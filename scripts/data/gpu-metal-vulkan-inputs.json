@@ -11,7 +11,7 @@
   },
   "translator": {
     "repository": "https://github.com/UniXNU/metal2vulkan",
-    "commit": "87a869f7fc4b73265d4812c40d8cccb6a83c7b17",
+    "commit": "8007f006aef5a9765a32a49fa3fa7d237daf993c",
     "branch": "development",
     "clone": "depth 1, blob filter, checked out source",
     "files": {
@@ -19,9 +19,10 @@
       "Cargo.toml": "090d2566d14917532391d8b3c614825d4a38b4b8f86ec7bd0877072faadfccbd",
       "crates/metal2vulkan-runtime/Cargo.toml": "1c7c553501e6db8a1ce26c965b33423a1719aedd377a10b108b5a6f1d852bd6e",
       "crates/metal2vulkan-runtime/src/lib.rs": "7564a30f402dad0ea3592459d653e41ab929d5c5f33348b0e1d2a89a1d99ef62",
-      "crates/metal2vulkan-runtime/src/device.rs": "9c798e192934999942023cdf4bd3cd8eaead9418fb7b0069ec74de98691c1af2",
+      "crates/metal2vulkan-runtime/src/device.rs": "aff07eadbff5056aa16a2b537bd243b06ffff635cc1fd63115d2147c419be0e6",
       "crates/metal2vulkan-runtime/src/counters.rs": "ba8b7f556989bfe017f77649edb8dc9b19d5db727cd646f9f522f6ab578fd513"
-    }
+    },
+    "source_ref": "refs/pull/1/head"
   },
   "mesa": {
     "repository": "https://gitlab.freedesktop.org/mesa/mesa",

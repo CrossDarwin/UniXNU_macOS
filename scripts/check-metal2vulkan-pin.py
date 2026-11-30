@@ -54,7 +54,12 @@ patches = [directory / name for name in names]
 git('fetch', '-q', inputs['repository'], '+refs/heads/%s:refs/remotes/upstream/%s' % (branch, branch))
 tip = git('rev-parse', 'upstream/' + branch).stdout.strip()
 if git('merge-base', '--is-ancestor', pin, 'upstream/' + branch, check=False).returncode:
-    fail('pin %s is no commit of upstream %s' % (pin, branch))
+    source_ref = inputs.get('source_ref', '')
+    if not re.fullmatch(r'refs/pull/[1-9][0-9]*/head', source_ref):
+        fail('pin %s is no commit of upstream %s' % (pin, branch))
+    git('fetch', '-q', inputs['repository'], source_ref)
+    if git('rev-parse', 'FETCH_HEAD').stdout.strip() != pin:
+        fail('review ref %s does not match the exact pin %s' % (source_ref, pin))
 behind = int(git('rev-list', '--count', '%s..upstream/%s' % (pin, branch)).stdout)
 if args.latest and pin != tip:
     fail('pin %s is %d commits behind upstream %s %s' % (pin[:12], behind, branch, tip[:12]))
