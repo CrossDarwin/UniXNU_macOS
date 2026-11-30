@@ -1,0 +1,75 @@
+diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
+index 1beeb97..933ec2d 100644
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -65,6 +65,35 @@
+ constexpr uint64_t ALWAYS_ON_FREQUENCY_HZ = 19'200'000;
+ constexpr double GPU_TICKS_PER_US = ALWAYS_ON_FREQUENCY_HZ / 1'000'000.0;
+ 
++static bool
++tu_darwin_gmem_qual_enabled()
++{
++   static int cached = -1;
++   int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
++   if (__builtin_expect(v < 0, 0)) {
++      const char *env = getenv("TU_DARWIN_GMEM_QUAL");
++      v = (env && strcmp(env, "1") == 0) ? 1 : 0;
++      __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
++   }
++   return v != 0;
++}
++
++/* N2 qualified large-area GMEM profiling predicate:
++ * Never bypasses no_linear_height4_pad (already enforced by use_sysmem_rendering before autotune).
++ * Lets Turnip's hardware timestamp PROFILED autotuner evaluate large-area (>=0.5 Mpx) 2..4 draw
++ * passes (e.g. post-fusion Stage Manager / Chrome compositing passes) instead of blindly skipping
++ * them via ignore_small_rp. Trivial 1-draw LOAD+STORE passes remain fast-rejected above. */
++static inline bool
++tu_darwin_gmem_qual_allow_small_rp(uint64_t area_px,
++                                   uint32_t drawcall_count,
++                                   bool any_color_load,
++                                   bool any_no_height4_pad)
++{
++   if (any_no_height4_pad || area_px < 524288ull || drawcall_count < 2)
++      return false;
++   return !any_color_load || drawcall_count >= 3;
++}
++
+ constexpr uint64_t
+ ticks_to_us(uint64_t ticks)
+ {
+@@ -1819,7 +1848,33 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+     *
+     * Note: If we detect a small RP to be latency sensitive, we enable the autotuner for it anyway.
+     */
+-   bool ignore_small_rp = !config.test(mod_flag::TUNE_SMALL) && rp_state->drawcall_count < 5 &&
++   bool gmem_qual_allow = false;
++   if (tu_darwin_gmem_qual_enabled() && rp_state->drawcall_count >= 2 &&
++       rp_state->drawcall_count < 5 &&
++       (config.is_enabled(algorithm::PROFILED) || config.is_enabled(algorithm::PROFILED_IMM))) {
++      uint64_t area_px = 0;
++      if (cmd_buffer->state.per_layer_render_area) {
++         area_px = (uint64_t) cmd_buffer->state.render_areas[0].extent.width *
++                   (uint64_t) cmd_buffer->state.render_areas[0].extent.height;
++      } else {
++         area_px = (uint64_t) cmd_buffer->state.render_areas[0].extent.width *
++                   (uint64_t) cmd_buffer->state.render_areas[0].extent.height;
++      }
++      bool any_color_load = false;
++      bool any_no_height4_pad = false;
++      for (unsigned i = 0; i < pass->attachment_count; i++) {
++         if (!vk_format_is_depth_or_stencil(pass->attachments[i].format) && pass->attachments[i].load)
++            any_color_load = true;
++         if (cmd_buffer->state.attachments && cmd_buffer->state.attachments[i] &&
++             cmd_buffer->state.attachments[i]->image &&
++             cmd_buffer->state.attachments[i]->image->no_linear_height4_pad)
++            any_no_height4_pad = true;
++      }
++      gmem_qual_allow = tu_darwin_gmem_qual_allow_small_rp(
++         area_px, rp_state->drawcall_count, any_color_load, any_no_height4_pad);
++   }
++   bool ignore_small_rp = !config.test(mod_flag::TUNE_SMALL) && !gmem_qual_allow &&
++                          rp_state->drawcall_count < 5 &&
+                           (!latency_info || !latency_info->seen_latency_spike);
+ 
+    if (!enabled || simultaneous_use || ignore_small_rp)

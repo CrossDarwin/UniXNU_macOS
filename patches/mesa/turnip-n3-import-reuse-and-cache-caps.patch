@@ -1,0 +1,1189 @@
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -73,8 +73,56 @@
+    void *mapping;
+    uint32_t token, fence;
+    bool cacheable, read_only;
++   uint64_t backing_ctx;
++   void (*backing_release)(uint64_t);
+ };
+ 
++/* N3-import: full identity key for external import BO + GPU VA reuse (TU_DARWIN_IMPORT_REUSE=1, default off).
++ * Keying on IOSurface ID or VA alone is forbidden: every field below is validated and compared explicitly. */
++#define TU_DARWIN_IMPORT_KEY_VERSION 1u
++struct tu_darwin_import_key {
++   uint32_t version;          /* must equal TU_DARWIN_IMPORT_KEY_VERSION */
++   uint32_t access;           /* 1 = RO, 3 = RW (bit0 read, bit1 write) */
++   uint64_t backing_gen;      /* backing/page/purgeable generation (nonzero, ABA-safe) */
++   uint64_t object_id;        /* backing object / IOSurface ID (never used alone) */
++   uint64_t offset;           /* byte offset within backing */
++   uint64_t length;           /* byte length (4 KiB multiple, matches import size) */
++   uint32_t plane;            /* plane index */
++   uint32_t pixel_format;     /* format / sRGB */
++   uint32_t bytes_per_row;    /* plane row stride */
++   uint32_t width;            /* texture width in pixels (0 for linear buffer) */
++   uint32_t height;           /* texture height in pixels (0 for linear buffer) */
++   uint32_t tiling_modifier;  /* tiling / layout / modifier */
++   uint32_t compression;      /* compression mode / flags */
++   uint32_t owner_pid;        /* must equal getpid() */
++   uint32_t asid_or_device;   /* ASID / device tag */
++   uint32_t reserved;         /* must be 0 */
++   uint64_t aba_epoch;        /* monotonic ABA prevention epoch */
++};
++static_assert(sizeof(struct tu_darwin_import_key) == 88, "tu_darwin_import_key layout");
++
++struct darwin_live_import {
++   uint64_t handle, iova, size, backing_ctx, gpu_epoch;
++   void (*backing_release)(uint64_t);
++   struct tu_darwin_import_key key;
++};
++
++struct darwin_cached_import {
++   uint64_t handle, iova, size, stamp, freed_s, backing_ctx, gpu_epoch;
++   uint32_t last_fence;
++   void (*backing_release)(uint64_t);
++   struct tu_darwin_import_key key;
++};
++
++struct darwin_import_cache_stats {
++   uint64_t hits, misses, invalidations, bytes_peak, evictions_cap_age, invalidations_reset_pressure;
++};
++
++struct darwin_backing_ref {
++   uint64_t ctx;
++   void (*release)(uint64_t);
++};
++
+ /* A freed BO whose fence completed stays whole (kernel handle, GPU mapping, CPU lease) in a size-class cache and is handed to the next
+  * allocation of its class: one BoAlloc + BoMap (the SMMU table update, about a millisecond) and one BoFree + unmap saved per reuse.
+  * Classes are the size rounded up to a quarter of its power of two (4 KiB steps up to 16 KiB). Replayable BOs (client addresses) and
+@@ -83,6 +131,7 @@
+  * (DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, warning or critical, the signal Apple's frameworks purge on) and when an allocation or a GPU range
+  * cannot be had (then the allocation is tried again). */
+ static volatile uint32_t darwin_memory_pressure;   /* bumped by the memory-pressure source; each device flushes once per change */
++static uint32_t darwin_restarts;                   /* submissions ended at a hang or fault (darwin_device_check_status) */
+ struct darwin_cached_bo {
+    uint64_t handle, iova, size, stamp, freed_s;   /* freed_s: monotonic seconds when it entered the cache */
+    void *mapping;
+@@ -148,6 +197,18 @@
+    pthread_cond_t fence_watcher_cond;
+    struct tu_device *fence_watcher_dev;
+    bool trim_timer_armed;
++   /* N3-import: external import BO + GPU VA reuse cache and live backing side-table (protected by lock). */
++   struct darwin_live_import *live_imports;
++   unsigned live_import_count, live_import_capacity;
++   struct darwin_cached_import *import_cache;
++   unsigned import_cache_count, import_cache_capacity;
++   uint64_t import_cache_bytes, import_cache_stamp, import_cache_cleaned_s;
++   uint64_t import_gpu_epoch;
++   uint32_t import_pressure_seen;
++   uint32_t import_pid;
++   struct darwin_import_cache_stats import_stats;
++   struct darwin_backing_ref *deferred_backings;
++   unsigned deferred_backing_count, deferred_backing_capacity;
+ };
+ static pthread_mutex_t darwin_stats_lock = PTHREAD_MUTEX_INITIALIZER;
+ static struct darwin_retire_state *darwin_stats_state;   /* protected by darwin_stats_lock */
+@@ -166,25 +227,140 @@
+ }
+ 
+ static uint64_t
++darwin_env_u64_default(const char *name, uint64_t defval, uint64_t minval, uint64_t maxval)
++{
++   const char *v = getenv(name);
++   if (!v || !*v)
++      return defval;
++   char *end = NULL;
++   unsigned long long val = strtoull(v, &end, 10);
++   if (end == v || *end != '\0')
++      return defval;
++   if (val < minval)
++      return minval;
++   if (val > maxval)
++      return maxval;
++   return (uint64_t)val;
++}
++
++/* Lazy/dynamic cap overrides (0 = defer to lazy env lookup, never file-scope static init). */
++static uint64_t darwin_bo_cache_max_override;
++static uint64_t darwin_bo_cache_max_bo_override;
++static uint32_t darwin_bo_cache_caps_overridden;
++
++static uint64_t
+ darwin_bo_cache_max_bo_bytes(void)
+ {
+-   static const uint64_t limit = darwin_env_mb_to_bytes("TU_DARWIN_BO_CACHE_MAX_BO_MB");
+-   return limit;
++   if (__atomic_load_n(&darwin_bo_cache_caps_overridden, __ATOMIC_ACQUIRE))
++      return __atomic_load_n(&darwin_bo_cache_max_bo_override, __ATOMIC_RELAXED);
++   return darwin_env_mb_to_bytes("TU_DARWIN_BO_CACHE_MAX_BO_MB");
+ }
+ 
+ static uint64_t
+ darwin_bo_cache_max_bytes(void)
+ {
+-   static const uint64_t limit = darwin_env_mb_to_bytes("TU_DARWIN_BO_CACHE_MAX_MB");
+-   return limit;
++   if (__atomic_load_n(&darwin_bo_cache_caps_overridden, __ATOMIC_ACQUIRE))
++      return __atomic_load_n(&darwin_bo_cache_max_override, __ATOMIC_RELAXED);
++   return darwin_env_mb_to_bytes("TU_DARWIN_BO_CACHE_MAX_MB");
+ }
+ 
+ static bool
+ darwin_bo_cache_idle_trim_enabled(void)
+ {
+-   static const bool enabled = debug_get_bool_option("TU_DARWIN_BO_CACHE_IDLE_TRIM", false);
+-   return enabled;
++   const char *v = getenv("TU_DARWIN_BO_CACHE_IDLE_TRIM");
++   return v && v[0] == '1' && v[1] == '\0';
+ }
++
++/* N3-import switch & caps: read lazily post-setenv (default OFF = current behaviour).
++ * Runtime override: 0 = read env, 1 = forced off, 2 = forced on. */
++static uint32_t darwin_import_reuse_override;
++static uint32_t darwin_import_caps_overridden;
++static uint64_t darwin_import_max_bytes_override;
++static uint64_t darwin_import_max_bo_bytes_override;
++static uint32_t darwin_import_max_entries_override;
++
++static bool
++darwin_import_reuse_enabled(void)
++{
++   const uint32_t ov = __atomic_load_n(&darwin_import_reuse_override, __ATOMIC_ACQUIRE);
++   if (ov == 1u)
++      return false;
++   if (ov == 2u)
++      return true;
++   const char *v = getenv("TU_DARWIN_IMPORT_REUSE");
++   return v && v[0] == '1' && v[1] == '\0';
++}
++
++static uint64_t
++darwin_import_cache_max_bytes(void)
++{
++   static constexpr uint64_t kHardCapBytes = 64ULL << 20;   /* joint Wired hard ceiling (#957) */
++   uint64_t bytes = 0;
++   if (__atomic_load_n(&darwin_import_caps_overridden, __ATOMIC_ACQUIRE))
++      bytes = __atomic_load_n(&darwin_import_max_bytes_override, __ATOMIC_RELAXED);
++   else {
++      const uint64_t env_bytes = darwin_env_mb_to_bytes("TU_DARWIN_IMPORT_CACHE_MAX_MB");
++      bytes = env_bytes ? env_bytes : (16ULL << 20);
++   }
++   return bytes > kHardCapBytes ? kHardCapBytes : bytes;
++}
++
++static uint64_t
++darwin_import_cache_max_bo_bytes(void)
++{
++   if (__atomic_load_n(&darwin_import_caps_overridden, __ATOMIC_ACQUIRE))
++      return __atomic_load_n(&darwin_import_max_bo_bytes_override, __ATOMIC_RELAXED);
++   const uint64_t env_bytes = darwin_env_mb_to_bytes("TU_DARWIN_IMPORT_CACHE_MAX_BO_MB");
++   return env_bytes ? env_bytes : (8ULL << 20);
++}
++
++static uint32_t
++darwin_import_cache_max_entries(void)
++{
++   if (__atomic_load_n(&darwin_import_caps_overridden, __ATOMIC_ACQUIRE))
++      return __atomic_load_n(&darwin_import_max_entries_override, __ATOMIC_RELAXED);
++   return (uint32_t)darwin_env_u64_default("TU_DARWIN_IMPORT_CACHE_MAX_ENTRIES", 32, 1, 256);
++}
++
++static uint64_t
++darwin_import_cache_idle_s(void)
++{
++   return darwin_env_u64_default("TU_DARWIN_IMPORT_CACHE_IDLE_S", 2, 1, 60);
++}
++
++struct darwin_tls_import_ctx {
++   bool active;
++   struct tu_darwin_import_key key;
++   uint64_t backing_ctx;
++   void (*retain_fn)(uint64_t);
++   void (*release_fn)(uint64_t);
++};
++static __thread struct darwin_tls_import_ctx darwin_tls_import;
++
++extern "C" __attribute__((visibility("default"))) void
++tu_darwin_import_context_push(const struct tu_darwin_import_key *key, uint64_t backing_ctx,
++                              void (*retain_fn)(uint64_t), void (*release_fn)(uint64_t));
++extern "C" __attribute__((visibility("default"))) void
++tu_darwin_import_context_push(const struct tu_darwin_import_key *key, uint64_t backing_ctx,
++                              void (*retain_fn)(uint64_t), void (*release_fn)(uint64_t))
++{
++   if (!key) {
++      memset(&darwin_tls_import, 0, sizeof(darwin_tls_import));
++      return;
++   }
++   darwin_tls_import.active = true;
++   darwin_tls_import.key = *key;
++   darwin_tls_import.backing_ctx = backing_ctx;
++   darwin_tls_import.retain_fn = retain_fn;
++   darwin_tls_import.release_fn = release_fn;
++}
++
++extern "C" __attribute__((visibility("default"))) void tu_darwin_import_context_pop(void);
++extern "C" __attribute__((visibility("default"))) void
++tu_darwin_import_context_pop(void)
++{
++   memset(&darwin_tls_import, 0, sizeof(darwin_tls_import));
++}
+ /* [0] kernel_alloc_attempts, [1] darwin_bo_init_host calls, [2] darwin_bo_init_host ns */
+ extern "C" { uint64_t tu_darwin_bo_obs_counters[3] = {}; }
+ 
+@@ -880,26 +1056,356 @@
+    return any;
+ }
+ 
+-/* Called under retire->lock: once per memory-pressure notification the whole cache goes back, and otherwise every BO not reused
+- * within a second of entering it, as freedreno's own BO cache keeps a freed BO (freedreno_bo_cache.c, fd_bo_cache_cleanup: "keep things
+- * in cache for at least 1 second", at most once a second). Without the second rule the cache held every BO the render server ever freed
+- * once the kernel stopped refusing allocations (untagged-7c2c611f: backboardd held 3099 MiB, the system's memory ran out). */
++/* ---- N3-import: self-contained external import BO + GPU VA reuse cache ---- */
++
++static bool
++darwin_backing_reserve_locked(struct darwin_retire_state *retire, unsigned extra)
++{
++   const unsigned need = retire->deferred_backing_count + retire->live_import_count + retire->import_cache_count + extra;
++   if (need <= retire->deferred_backing_capacity)
++      return true;
++   unsigned cap = retire->deferred_backing_capacity ? retire->deferred_backing_capacity : 32;
++   while (cap < need)
++      cap *= 2;
++   struct darwin_backing_ref *arr = (struct darwin_backing_ref *)realloc(retire->deferred_backings, cap * sizeof(*arr));
++   if (!arr)
++      return false;
++   retire->deferred_backings = arr;
++   retire->deferred_backing_capacity = cap;
++   return true;
++}
++
++static void
++darwin_backing_queue_locked(struct darwin_retire_state *retire, uint64_t ctx, void (*release)(uint64_t))
++{
++   if (!release)
++      return;
++   if (retire->deferred_backing_count == retire->deferred_backing_capacity) {
++      unsigned cap = retire->deferred_backing_capacity ? retire->deferred_backing_capacity * 2 : 32;
++      struct darwin_backing_ref *arr = (struct darwin_backing_ref *)realloc(retire->deferred_backings, cap * sizeof(*arr));
++      if (!arr)
++         return;   /* pre-reserved at live_import insert, so unreachable in practice */
++      retire->deferred_backings = arr;
++      retire->deferred_backing_capacity = cap;
++   }
++   retire->deferred_backings[retire->deferred_backing_count++] = {ctx, release};
++}
++
++static void
++darwin_backing_take_locked(struct darwin_retire_state *retire, struct darwin_backing_ref **out, unsigned *out_count)
++{
++   *out = NULL;
++   *out_count = 0;
++   if (!retire->deferred_backing_count)
++      return;
++   const unsigned n = retire->deferred_backing_count;
++   struct darwin_backing_ref *copy = (struct darwin_backing_ref *)malloc(n * sizeof(*copy));
++   if (!copy)
++      return;   /* leave queued in retire->deferred_backings for the next drain */
++   memcpy(copy, retire->deferred_backings, n * sizeof(*copy));
++   retire->deferred_backing_count = 0;
++   *out = copy;
++   *out_count = n;
++}
++
++static void
++darwin_backing_release_batch(struct darwin_backing_ref *batch, unsigned count)
++{
++   if (!batch)
++      return;
++   for (unsigned i = 0; i < count; ++i)
++      if (batch[i].release)
++         batch[i].release(batch[i].ctx);
++   free(batch);
++}
++
++static bool
++darwin_import_key_valid(const struct tu_darwin_import_key *k, uint64_t size,
++                        uint64_t backing_ctx, void (*retain_fn)(uint64_t), void (*release_fn)(uint64_t))
++{
++   if (!k || k->version != TU_DARWIN_IMPORT_KEY_VERSION || k->reserved != 0)
++      return false;
++   if (k->backing_gen == 0 || k->object_id == 0)
++      return false;   /* keying on IOSurface ID or VA alone is forbidden */
++   if (k->length == 0 || k->length != size || (k->length & 4095u))
++      return false;
++   if (k->access != 1u && k->access != 3u)
++      return false;
++   if (k->owner_pid != (uint32_t)getpid())
++      return false;
++   if (!backing_ctx || !retain_fn || !release_fn)
++      return false;
++   return true;
++}
++
++static bool
++darwin_import_key_equal(const struct tu_darwin_import_key *a, const struct tu_darwin_import_key *b)
++{
++   return a->version == b->version &&
++          a->access == b->access &&
++          a->backing_gen == b->backing_gen &&
++          a->object_id == b->object_id &&
++          a->offset == b->offset &&
++          a->length == b->length &&
++          a->plane == b->plane &&
++          a->pixel_format == b->pixel_format &&
++          a->bytes_per_row == b->bytes_per_row &&
++          a->width == b->width &&
++          a->height == b->height &&
++          a->tiling_modifier == b->tiling_modifier &&
++          a->compression == b->compression &&
++          a->owner_pid == b->owner_pid &&
++          a->asid_or_device == b->asid_or_device &&
++          a->reserved == b->reserved &&
++          a->aba_epoch == b->aba_epoch;
++}
++
++/* Nonzero monotonic GPU+process epoch; 0 means poisoned/reset-unsafe (reuse disabled & cache flushed). */
++static uint64_t
++darwin_import_current_gpu_epoch(void)
++{
++   uint64_t epoch = 1u;
++   NativeAdrenoSharedStatus s = {};
++   if (dw_read_shared_status(&s)) {
++      if (s.flags & NativeAdrenoStatusPoisoned)
++         return 0;
++      epoch ^= ((uint64_t)s.recovery_epoch << 32) | ((uint64_t)(s.fault_epoch & 0xFFFFu) << 16) |
++               (uint64_t)(s.suspends & 0xFFFFu);
++   }
++   const uint32_t restarts = p_atomic_read(&darwin_restarts);
++   epoch ^= ((uint64_t)restarts << 48) ^ ((uint64_t)(uint32_t)getpid() << 1);
++   return epoch ? epoch : 1u;
++}
++
++static bool
++darwin_retire_grow_locked(struct darwin_retire_state *retire)
++{
++   if (retire->count < retire->capacity)
++      return true;
++   const unsigned capacity = retire->capacity ? retire->capacity * 2 : 64;
++   struct darwin_retired_bo *entries = (struct darwin_retired_bo *)calloc(capacity, sizeof(*entries));
++   if (!entries)
++      return false;
++   for (unsigned i = 0; i < retire->count; ++i)
++      entries[i] = retire->entries[(retire->head + i) % retire->capacity];
++   free(retire->entries);
++   retire->entries = entries;
++   retire->capacity = capacity;
++   retire->head = 0;
++   return true;
++}
++
++static bool
++darwin_import_enqueue_retire_locked(struct tu_device *dev, struct darwin_retire_state *retire,
++                                    const struct darwin_cached_import *e)
++{
++   if (!darwin_retire_grow_locked(retire)) {
++      if (retire->failure == VK_SUCCESS)
++         retire->failure = vk_device_set_lost(&dev->vk, "deferred BO queue cannot grow for import eviction");
++      return false;
++   }
++   const unsigned slot = (retire->head + retire->count) % retire->capacity;
++   retire->entries[slot] = {e->handle, e->iova, e->size, NULL, 0, e->last_fence, false, e->key.access == 1u,
++                            e->backing_ctx, e->backing_release};
++   ++retire->count;
++   ++retire->enqueued;
++   return true;
++}
++
++static bool
++darwin_import_evict_at_locked(struct tu_device *dev, struct darwin_retire_state *retire, unsigned at, bool cap_or_age)
++{
++   struct darwin_cached_import e = retire->import_cache[at];
++   if (!darwin_import_enqueue_retire_locked(dev, retire, &e))
++      return false;
++   retire->import_cache_bytes -= e.size;
++   retire->import_cache[at] = retire->import_cache[--retire->import_cache_count];
++   ++retire->import_stats.invalidations;
++   if (cap_or_age)
++      ++retire->import_stats.evictions_cap_age;
++   return true;
++}
++
++static bool
++darwin_import_cache_flush_locked(struct tu_device *dev, struct darwin_retire_state *retire, bool reset_or_pressure)
++{
++   const bool any = retire->import_cache_count != 0;
++   for (unsigned i = retire->import_cache_count; i-- > 0;) {
++      if (darwin_import_evict_at_locked(dev, retire, i, false) && reset_or_pressure)
++         ++retire->import_stats.invalidations_reset_pressure;
++   }
++   return any;
++}
++
++static bool
++darwin_import_check_invalidation_locked(struct tu_device *dev, struct darwin_retire_state *retire, uint64_t *out_epoch)
++{
++   const uint32_t pressure = p_atomic_read(&darwin_memory_pressure);
++   const uint32_t pid = (uint32_t)getpid();
++   const uint64_t epoch = darwin_import_current_gpu_epoch();
++   if (out_epoch)
++      *out_epoch = epoch;
++   const bool enabled = darwin_import_reuse_enabled();
++   const bool pressure_hit = pressure != retire->import_pressure_seen;
++   const bool epoch_changed = epoch == 0 || (retire->import_gpu_epoch != 0 && epoch != retire->import_gpu_epoch);
++   const bool pid_changed = retire->import_pid != 0 && pid != retire->import_pid;
++   if (pressure_hit)
++      retire->import_pressure_seen = pressure;
++   if (epoch)
++      retire->import_gpu_epoch = epoch;
++   retire->import_pid = pid;
++   if (!enabled || pressure_hit || epoch_changed || pid_changed) {
++      if (retire->import_cache_count > 0)
++         darwin_import_cache_flush_locked(dev, retire, pressure_hit || epoch_changed);
++      return true;
++   }
++   return false;
++}
++
+ static void
++darwin_import_cache_trim_locked(struct tu_device *dev, struct darwin_retire_state *retire)
++{
++   if (darwin_import_check_invalidation_locked(dev, retire, NULL))
++      return;
++   if (!retire->import_cache_count)
++      return;
++   const uint64_t now = (uint64_t)(os_time_get_nano() / 1000000000);
++   if (now == retire->import_cache_cleaned_s)
++      return;
++   retire->import_cache_cleaned_s = now;
++   const uint64_t max_age = darwin_import_cache_idle_s();
++   for (unsigned i = retire->import_cache_count; i-- > 0;) {
++      if (now >= retire->import_cache[i].freed_s && now - retire->import_cache[i].freed_s >= max_age)
++         darwin_import_evict_at_locked(dev, retire, i, true);
++   }
++}
++
++static void
++darwin_import_enforce_caps_locked(struct tu_device *dev, struct darwin_retire_state *retire)
++{
++   const uint64_t max_bytes = darwin_import_cache_max_bytes();
++   const uint32_t max_entries = darwin_import_cache_max_entries();
++   while (retire->import_cache_count > 0 &&
++          (retire->import_cache_bytes > max_bytes || retire->import_cache_count > max_entries)) {
++      unsigned oldest = 0;
++      for (unsigned i = 1; i < retire->import_cache_count; ++i) {
++         if (retire->import_cache[i].stamp < retire->import_cache[oldest].stamp)
++            oldest = i;
++      }
++      if (!darwin_import_evict_at_locked(dev, retire, oldest, true))
++         break;
++   }
++}
++
++static void
++darwin_import_invalidate_stale_locked(struct tu_device *dev, struct darwin_retire_state *retire,
++                                      const struct tu_darwin_import_key *key)
++{
++   for (unsigned i = retire->import_cache_count; i-- > 0;) {
++      const struct tu_darwin_import_key *ck = &retire->import_cache[i].key;
++      if (ck->object_id == key->object_id && ck->plane == key->plane &&
++          ck->offset == key->offset && ck->owner_pid == key->owner_pid &&
++          !darwin_import_key_equal(ck, key))
++         darwin_import_evict_at_locked(dev, retire, i, false);
++   }
++}
++
++static bool
++darwin_import_cache_get_locked(struct darwin_retire_state *retire, const struct tu_darwin_import_key *key,
++                               uint64_t gpu_epoch, struct darwin_cached_import *out)
++{
++   for (unsigned i = 0; i < retire->import_cache_count; ++i) {
++      if (retire->import_cache[i].gpu_epoch == gpu_epoch &&
++          darwin_import_key_equal(&retire->import_cache[i].key, key)) {
++         *out = retire->import_cache[i];
++         retire->import_cache_bytes -= out->size;
++         retire->import_cache[i] = retire->import_cache[--retire->import_cache_count];
++         ++retire->import_stats.hits;
++         return true;
++      }
++   }
++   ++retire->import_stats.misses;
++   return false;
++}
++
++static bool
++darwin_import_cache_put_locked(struct tu_device *dev, struct darwin_retire_state *retire,
++                               const struct darwin_live_import *live, uint32_t last_fence)
++{
++   const uint64_t max_bytes = darwin_import_cache_max_bytes();
++   const uint64_t max_bo_bytes = darwin_import_cache_max_bo_bytes();
++   if (live->size > max_bo_bytes || live->size > max_bytes)
++      return false;
++   if (retire->import_cache_count == retire->import_cache_capacity) {
++      const unsigned cap = retire->import_cache_capacity ? retire->import_cache_capacity * 2 : 32;
++      struct darwin_cached_import *arr = (struct darwin_cached_import *)realloc(retire->import_cache, cap * sizeof(*arr));
++      if (!arr)
++         return false;
++      retire->import_cache = arr;
++      retire->import_cache_capacity = cap;
++   }
++   retire->import_cache[retire->import_cache_count++] = {
++      live->handle, live->iova, live->size, ++retire->import_cache_stamp,
++      (uint64_t)(os_time_get_nano() / 1000000000), live->backing_ctx, live->gpu_epoch,
++      last_fence, live->backing_release, live->key,
++   };
++   retire->import_cache_bytes += live->size;
++   darwin_import_enforce_caps_locked(dev, retire);
++   if (retire->import_cache_bytes > retire->import_stats.bytes_peak)
++      retire->import_stats.bytes_peak = retire->import_cache_bytes;
++   return true;
++}
++
++static bool
++darwin_live_import_add_locked(struct darwin_retire_state *retire, const struct darwin_live_import *entry)
++{
++   if (!darwin_backing_reserve_locked(retire, 1))
++      return false;
++   if (retire->live_import_count == retire->live_import_capacity) {
++      const unsigned cap = retire->live_import_capacity ? retire->live_import_capacity * 2 : 32;
++      struct darwin_live_import *arr = (struct darwin_live_import *)realloc(retire->live_imports, cap * sizeof(*arr));
++      if (!arr)
++         return false;
++      retire->live_imports = arr;
++      retire->live_import_capacity = cap;
++   }
++   retire->live_imports[retire->live_import_count++] = *entry;
++   return true;
++}
++
++static bool
++darwin_live_import_take_locked(struct darwin_retire_state *retire, uint64_t handle, struct darwin_live_import *out)
++{
++   for (unsigned i = 0; i < retire->live_import_count; ++i) {
++      if (retire->live_imports[i].handle == handle) {
++         *out = retire->live_imports[i];
++         retire->live_imports[i] = retire->live_imports[--retire->live_import_count];
++         return true;
++      }
++   }
++   return false;
++}
++
++/* Called under retire->lock: once per memory-pressure notification the whole cache goes back (BO cache first, then
++ * import reuse cache per joint Wired eviction priority), and otherwise every BO not reused within a second of entering it. */
++static void
+ darwin_cache_trim(struct tu_device *dev, struct darwin_retire_state *retire)
+ {
+    const uint32_t pressure = p_atomic_read(&darwin_memory_pressure);
+    if (pressure != retire->pressure_seen) {
+       retire->pressure_seen = pressure;
+       darwin_cache_flush(dev, retire);
++      darwin_import_check_invalidation_locked(dev, retire, NULL);
+       return;
+    }
+    const uint64_t now = (uint64_t)(os_time_get_nano() / 1000000000);
+-   if (now == retire->cache_cleaned_s)
+-      return;
+-   retire->cache_cleaned_s = now;
+-   for (unsigned i = retire->cache_count; i-- > 0;)
+-      if (now - retire->cache[i].freed_s > 1)
+-         darwin_cache_evict(dev, retire, i);
++   if (now != retire->cache_cleaned_s) {
++      retire->cache_cleaned_s = now;
++      for (unsigned i = retire->cache_count; i-- > 0;)
++         if (now - retire->cache[i].freed_s > 1)
++            darwin_cache_evict(dev, retire, i);
++   }
++   darwin_import_cache_trim_locked(dev, retire);
+ }
+ 
+ /* The process's memory-pressure source, made once: libdispatch delivers the kernel's memorystatus levels to it. */
+@@ -959,6 +1465,11 @@
+             ready = false;   /* the kernel still holds it: try again at the next sweep */
+          else if (released != VK_SUCCESS)
+             return released;
++         else if (bo->backing_release) {
++            darwin_backing_queue_locked(retire, bo->backing_ctx, bo->backing_release);
++            bo->backing_release = NULL;
++            bo->backing_ctx = 0;
++         }
+       }
+       if (ready) {
+          ++retire->reaped;
+@@ -984,9 +1495,16 @@
+       pthread_mutex_lock(&retire->lock);
+    }
+    VkResult result = darwin_reap_locked(dev, retire);
+-   if (result == VK_SUCCESS)
++   if (result == VK_SUCCESS) {
+       darwin_cache_trim(dev, retire);
++      if (retire->count > 0)
++         result = darwin_reap_locked(dev, retire);
++   }
++   struct darwin_backing_ref *batch = NULL;
++   unsigned batch_count = 0;
++   darwin_backing_take_locked(retire, &batch, &batch_count);
+    pthread_mutex_unlock(&retire->lock);
++   darwin_backing_release_batch(batch, batch_count);
+    return result;
+ }
+ 
+@@ -994,6 +1512,8 @@
+ darwin_idle_trim_cb(void *ctx)
+ {
+    struct darwin_retire_state *expected = (struct darwin_retire_state *)ctx;
++   struct darwin_backing_ref *batch = NULL;
++   unsigned batch_count = 0;
+    pthread_mutex_lock(&darwin_stats_lock);
+    if (darwin_stats_state != expected || !expected || !expected->fence_watcher_dev) {
+       pthread_mutex_unlock(&darwin_stats_lock);
+@@ -1004,11 +1524,16 @@
+    if (expected->failure == VK_SUCCESS) {
+       darwin_reap_locked(expected->fence_watcher_dev, expected);
+       darwin_cache_trim(expected->fence_watcher_dev, expected);
++      if (expected->count > 0)
++         darwin_reap_locked(expected->fence_watcher_dev, expected);
+    }
+-   if (expected->failure == VK_SUCCESS && (expected->cache_count > 0 || expected->count > 0))
++   if (expected->failure == VK_SUCCESS &&
++       (expected->cache_count > 0 || expected->import_cache_count > 0 || expected->count > 0))
+       darwin_arm_idle_trim_locked(expected);
++   darwin_backing_take_locked(expected, &batch, &batch_count);
+    pthread_mutex_unlock(&expected->lock);
+    pthread_mutex_unlock(&darwin_stats_lock);
++   darwin_backing_release_batch(batch, batch_count);
+ }
+ 
+ /* Called under retire->lock. Schedules a one-shot 2 s idle trim pass when entries remain. */
+@@ -1027,6 +1552,8 @@
+ extern "C" __attribute__((visibility("default"))) uint64_t
+ tu_darwin_bo_cache_trim(uint64_t max_age_s)
+ {
++   struct darwin_backing_ref *batch = NULL;
++   unsigned batch_count = 0;
+    pthread_mutex_lock(&darwin_stats_lock);
+    struct darwin_retire_state *retire = darwin_stats_state;
+    if (!retire || !retire->fence_watcher_dev) {
+@@ -1049,12 +1576,159 @@
+          }
+       }
+       evicted = before > retire->cache_bytes ? before - retire->cache_bytes : 0;
++   }
++   darwin_backing_take_locked(retire, &batch, &batch_count);
++   pthread_mutex_unlock(&retire->lock);
++   pthread_mutex_unlock(&darwin_stats_lock);
++   darwin_backing_release_batch(batch, batch_count);
++   return evicted;
++}
++
++extern "C" __attribute__((visibility("default"))) uint64_t tu_darwin_bo_cache_set_caps(uint64_t max_bytes, uint64_t max_bo_bytes);
++extern "C" __attribute__((visibility("default"))) uint64_t
++tu_darwin_bo_cache_set_caps(uint64_t max_bytes, uint64_t max_bo_bytes)
++{
++   __atomic_store_n(&darwin_bo_cache_max_override, max_bytes, __ATOMIC_RELAXED);
++   __atomic_store_n(&darwin_bo_cache_max_bo_override, max_bo_bytes, __ATOMIC_RELAXED);
++   __atomic_store_n(&darwin_bo_cache_caps_overridden, 1u, __ATOMIC_RELEASE);
++   pthread_mutex_lock(&darwin_stats_lock);
++   struct darwin_retire_state *retire = darwin_stats_state;
++   if (!retire || !retire->fence_watcher_dev) {
++      pthread_mutex_unlock(&darwin_stats_lock);
++      return 0;
++   }
++   pthread_mutex_lock(&retire->lock);
++   struct tu_device *dev = retire->fence_watcher_dev;
++   const uint64_t before = retire->cache_bytes;
++   if (retire->failure == VK_SUCCESS && max_bytes > 0) {
++      uint64_t min_stamp = 0;
++      while (retire->cache_bytes > max_bytes && retire->cache_count > 0) {
++         int oldest = -1;
++         for (unsigned i = 0; i < retire->cache_count; ++i) {
++            if (retire->cache[i].stamp <= min_stamp)
++               continue;
++            if (oldest < 0 || retire->cache[i].stamp < retire->cache[oldest].stamp)
++               oldest = (int)i;
++         }
++         if (oldest < 0)
++            break;
++         const uint64_t stamp = retire->cache[oldest].stamp;
++         VkResult ev = darwin_cache_evict(dev, retire, (unsigned)oldest);
++         if (ev == VK_NOT_READY) {
++            min_stamp = stamp;
++            continue;
++         }
++         if (ev != VK_SUCCESS)
++            break;
++      }
++   }
++   const uint64_t evicted = before > retire->cache_bytes ? before - retire->cache_bytes : 0;
++   pthread_mutex_unlock(&retire->lock);
++   pthread_mutex_unlock(&darwin_stats_lock);
++   return evicted;
++}
++
++extern "C" __attribute__((visibility("default"))) uint64_t tu_darwin_import_cache_trim(uint64_t max_age_s);
++extern "C" __attribute__((visibility("default"))) uint64_t
++tu_darwin_import_cache_trim(uint64_t max_age_s)
++{
++   struct darwin_backing_ref *batch = NULL;
++   unsigned batch_count = 0;
++   pthread_mutex_lock(&darwin_stats_lock);
++   struct darwin_retire_state *retire = darwin_stats_state;
++   if (!retire || !retire->fence_watcher_dev) {
++      pthread_mutex_unlock(&darwin_stats_lock);
++      return 0;
+    }
++   pthread_mutex_lock(&retire->lock);
++   struct tu_device *dev = retire->fence_watcher_dev;
++   uint64_t evicted = 0;
++   if (retire->failure == VK_SUCCESS) {
++      const uint64_t before = retire->import_cache_bytes;
++      if (max_age_s == 0) {
++         darwin_import_cache_flush_locked(dev, retire, true);
++      } else {
++         const uint64_t now = (uint64_t)(os_time_get_nano() / 1000000000);
++         for (unsigned i = retire->import_cache_count; i-- > 0;) {
++            if (now >= retire->import_cache[i].freed_s && now - retire->import_cache[i].freed_s >= max_age_s)
++               darwin_import_evict_at_locked(dev, retire, i, true);
++         }
++      }
++      evicted = before > retire->import_cache_bytes ? before - retire->import_cache_bytes : 0;
++      darwin_reap_locked(dev, retire);
++   }
++   darwin_backing_take_locked(retire, &batch, &batch_count);
+    pthread_mutex_unlock(&retire->lock);
+    pthread_mutex_unlock(&darwin_stats_lock);
++   darwin_backing_release_batch(batch, batch_count);
+    return evicted;
+ }
+ 
++extern "C" __attribute__((visibility("default"))) void tu_darwin_import_cache_set_enabled(uint32_t enabled);
++extern "C" __attribute__((visibility("default"))) void
++tu_darwin_import_cache_set_enabled(uint32_t enabled)
++{
++   __atomic_store_n(&darwin_import_reuse_override, enabled ? 2u : 1u, __ATOMIC_RELEASE);
++   if (!enabled)
++      (void)tu_darwin_import_cache_trim(0);
++}
++
++extern "C" __attribute__((visibility("default"))) uint64_t
++tu_darwin_import_cache_set_caps(uint64_t max_bytes, uint64_t max_bo_bytes, uint32_t max_entries);
++extern "C" __attribute__((visibility("default"))) uint64_t
++tu_darwin_import_cache_set_caps(uint64_t max_bytes, uint64_t max_bo_bytes, uint32_t max_entries)
++{
++   __atomic_store_n(&darwin_import_max_bytes_override, max_bytes, __ATOMIC_RELAXED);
++   __atomic_store_n(&darwin_import_max_bo_bytes_override, max_bo_bytes, __ATOMIC_RELAXED);
++   __atomic_store_n(&darwin_import_max_entries_override, max_entries ? max_entries : 1u, __ATOMIC_RELAXED);
++   __atomic_store_n(&darwin_import_caps_overridden, 1u, __ATOMIC_RELEASE);
++   struct darwin_backing_ref *batch = NULL;
++   unsigned batch_count = 0;
++   pthread_mutex_lock(&darwin_stats_lock);
++   struct darwin_retire_state *retire = darwin_stats_state;
++   if (!retire || !retire->fence_watcher_dev) {
++      pthread_mutex_unlock(&darwin_stats_lock);
++      return 0;
++   }
++   pthread_mutex_lock(&retire->lock);
++   struct tu_device *dev = retire->fence_watcher_dev;
++   const uint64_t before = retire->import_cache_bytes;
++   if (retire->failure == VK_SUCCESS) {
++      darwin_import_enforce_caps_locked(dev, retire);
++      darwin_reap_locked(dev, retire);
++   }
++   const uint64_t evicted = before > retire->import_cache_bytes ? before - retire->import_cache_bytes : 0;
++   darwin_backing_take_locked(retire, &batch, &batch_count);
++   pthread_mutex_unlock(&retire->lock);
++   pthread_mutex_unlock(&darwin_stats_lock);
++   darwin_backing_release_batch(batch, batch_count);
++   return evicted;
++}
++
++extern "C" __attribute__((visibility("default"))) void tu_darwin_import_cache_stats(uint64_t out[8]);
++extern "C" __attribute__((visibility("default"))) void
++tu_darwin_import_cache_stats(uint64_t out[8])
++{
++   memset(out, 0, 8 * sizeof(uint64_t));
++   pthread_mutex_lock(&darwin_stats_lock);
++   struct darwin_retire_state *retire = darwin_stats_state;
++   if (!retire) {
++      pthread_mutex_unlock(&darwin_stats_lock);
++      return;
++   }
++   pthread_mutex_lock(&retire->lock);
++   out[0] = retire->import_stats.hits;
++   out[1] = retire->import_stats.misses;
++   out[2] = retire->import_stats.invalidations;
++   out[3] = retire->import_cache_bytes;
++   out[4] = retire->import_stats.bytes_peak;
++   out[5] = retire->import_cache_count;
++   out[6] = retire->import_stats.evictions_cap_age;
++   out[7] = retire->import_stats.invalidations_reset_pressure;
++   pthread_mutex_unlock(&retire->lock);
++   pthread_mutex_unlock(&darwin_stats_lock);
++}
++
+ static VkResult
+ darwin_map_failure(struct tu_device *dev, uint64_t handle, uint64_t iova,
+                    uint64_t size, kern_return_t map_error, bool own_iova = true)
+@@ -1137,17 +1811,30 @@
+       }
+    }
+ 
+-   for (bool flushed = false; !reused;) {
++   for (unsigned flush_stage = 0; !reused;) {
+       VkResult result = VK_SUCCESS;
+       if (lazy_vma)
+          iova = lazy_vma->msm.iova;
+       else
+          result = darwin_allocate_iova(dev, alloc_size, client_iova, flags, &iova);
+-      if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && !flushed) {
+-         flushed = true;
++      if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && flush_stage < 2u) {
++         bool any = false;
++         struct darwin_backing_ref *batch = NULL;
++         unsigned batch_count = 0;
+          pthread_mutex_lock(&retire->lock);
+-         bool any = darwin_cache_flush(dev, retire);
++         if (flush_stage == 0u) {
++            flush_stage = 1u;
++            any = darwin_cache_flush(dev, retire);
++         }
++         if (!any && flush_stage < 2u) {
++            flush_stage = 2u;
++            any = darwin_import_cache_flush_locked(dev, retire, true);
++            if (any && retire->failure == VK_SUCCESS)
++               darwin_reap_locked(dev, retire);
++            darwin_backing_take_locked(retire, &batch, &batch_count);
++         }
+          pthread_mutex_unlock(&retire->lock);
++         darwin_backing_release_batch(batch, batch_count);
+          if (any)
+             continue;
+       }
+@@ -1162,11 +1849,24 @@
+       if (kr != KERN_SUCCESS) {
+          if (!lazy_vma)
+             darwin_free_iova(dev, iova, alloc_size);
+-         if (!flushed) {   /* memory may be held by cached BOs */
+-            flushed = true;
++         if (flush_stage < 2u) {   /* memory may be held by cached BOs (priority #1) or cached imports (priority #2) */
++            bool any = false;
++            struct darwin_backing_ref *batch = NULL;
++            unsigned batch_count = 0;
+             pthread_mutex_lock(&retire->lock);
+-            bool any = darwin_cache_flush(dev, retire);
++            if (flush_stage == 0u) {
++               flush_stage = 1u;
++               any = darwin_cache_flush(dev, retire);
++            }
++            if (!any && flush_stage < 2u) {
++               flush_stage = 2u;
++               any = darwin_import_cache_flush_locked(dev, retire, true);
++               if (any && retire->failure == VK_SUCCESS)
++                  darwin_reap_locked(dev, retire);
++               darwin_backing_take_locked(retire, &batch, &batch_count);
++            }
+             pthread_mutex_unlock(&retire->lock);
++            darwin_backing_release_batch(batch, batch_count);
+             if (any)
+                continue;
+          }
+@@ -1251,26 +1951,108 @@
+    VkResult collected = darwin_collect_retired(dev);
+    if (collected != VK_SUCCESS)
+       return collected;
+-   uint64_t iova;
+-   VkResult result = darwin_allocate_iova(dev, size, 0, TU_BO_ALLOC_NO_FLAGS, &iova);
+-   if (result != VK_SUCCESS)
+-      return result;
+ 
+-   NativeAdrenoAbiBoImport import = {.address = (uint64_t)(uintptr_t)pointer, .bytes = size};
+-   NativeAdrenoAbiBoAllocReply reply = {};
+-   kern_return_t kr = dw_call(NativeAdrenoMethodBoImport, &import, sizeof(import), &reply, sizeof(reply));
+-   if (kr != KERN_SUCCESS) {
+-      darwin_free_iova(dev, iova, size);
+-      return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE, "BoImport failed: 0x%x", kr);
++   struct darwin_retire_state *retire = (struct darwin_retire_state *)dev->darwin_retire;
++   const bool use_key = darwin_import_reuse_enabled() && darwin_tls_import.active &&
++                        darwin_import_key_valid(&darwin_tls_import.key, size, darwin_tls_import.backing_ctx,
++                                                darwin_tls_import.retain_fn, darwin_tls_import.release_fn);
++   uint64_t gpu_epoch = 0;
++   uint64_t handle = 0;
++   uint64_t iova = 0;
++   bool reused = false;
++
++   if (use_key) {
++      struct darwin_cached_import hit = {};
++      struct darwin_backing_ref *batch = NULL;
++      unsigned batch_count = 0;
++      pthread_mutex_lock(&retire->lock);
++      const bool invalidated = darwin_import_check_invalidation_locked(dev, retire, &gpu_epoch);
++      if (!invalidated && gpu_epoch != 0 && retire->failure == VK_SUCCESS) {
++         if (darwin_import_cache_get_locked(retire, &darwin_tls_import.key, gpu_epoch, &hit)) {
++            struct darwin_live_import live = {
++               hit.handle, hit.iova, hit.size, hit.backing_ctx, hit.gpu_epoch, hit.backing_release, hit.key,
++            };
++            if (darwin_live_import_add_locked(retire, &live)) {
++               handle = hit.handle;
++               iova = hit.iova;
++               reused = true;
++            } else {
++               /* OOM tracking live entry: retire hit safely instead of leaking backing ref. */
++               darwin_import_enqueue_retire_locked(dev, retire, &hit);
++               darwin_reap_locked(dev, retire);
++            }
++         } else {
++            /* Proactively drop stale entries for the same object/plane/offset with old gen/access/layout. */
++            darwin_import_invalidate_stale_locked(dev, retire, &darwin_tls_import.key);
++            if (retire->count > 0)
++               darwin_reap_locked(dev, retire);
++         }
++      }
++      darwin_backing_take_locked(retire, &batch, &batch_count);
++      pthread_mutex_unlock(&retire->lock);
++      darwin_backing_release_batch(batch, batch_count);
+    }
+-   NativeAdrenoAbiBoMap map = {.handle = reply.handle, .iova = iova, .permissions = 3u, .writeback = 0, .shareability = 2};
+-   NativeAdrenoAbiBoMapReply mapped = {};
+-   kr = dw_call(NativeAdrenoMethodBoMap, &map, sizeof(map), &mapped, sizeof(mapped));
+-   if (kr != KERN_SUCCESS) {
+-      return darwin_map_failure(dev, reply.handle, iova, size, kr);
++
++   if (!reused) {
++      VkResult result = VK_SUCCESS;
++      for (unsigned flush_stage = 0;;) {
++         result = darwin_allocate_iova(dev, size, 0, TU_BO_ALLOC_NO_FLAGS, &iova);
++         if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && flush_stage < 2u) {
++            bool any = false;
++            struct darwin_backing_ref *batch = NULL;
++            unsigned batch_count = 0;
++            pthread_mutex_lock(&retire->lock);
++            if (flush_stage == 0u) {
++               flush_stage = 1u;
++               any = darwin_cache_flush(dev, retire);
++            }
++            if (!any && flush_stage < 2u) {
++               flush_stage = 2u;
++               any = darwin_import_cache_flush_locked(dev, retire, true);
++               if (any && retire->failure == VK_SUCCESS)
++                  darwin_reap_locked(dev, retire);
++               darwin_backing_take_locked(retire, &batch, &batch_count);
++            }
++            pthread_mutex_unlock(&retire->lock);
++            darwin_backing_release_batch(batch, batch_count);
++            if (any)
++               continue;
++         }
++         break;
++      }
++      if (result != VK_SUCCESS)
++         return result;
++
++      NativeAdrenoAbiBoImport import = {.address = (uint64_t)(uintptr_t)pointer, .bytes = size};
++      NativeAdrenoAbiBoAllocReply reply = {};
++      kern_return_t kr = dw_call(NativeAdrenoMethodBoImport, &import, sizeof(import), &reply, sizeof(reply));
++      if (kr != KERN_SUCCESS) {
++         darwin_free_iova(dev, iova, size);
++         return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE, "BoImport failed: 0x%x", kr);
++      }
++      const uint32_t perms = use_key ? darwin_tls_import.key.access : 3u;
++      NativeAdrenoAbiBoMap map = {.handle = reply.handle, .iova = iova, .permissions = perms, .writeback = 0, .shareability = 2};
++      NativeAdrenoAbiBoMapReply mapped = {};
++      kr = dw_call(NativeAdrenoMethodBoMap, &map, sizeof(map), &mapped, sizeof(mapped));
++      if (kr != KERN_SUCCESS) {
++         return darwin_map_failure(dev, reply.handle, iova, size, kr);
++      }
++      handle = reply.handle;
++      if (use_key && gpu_epoch != 0) {
++         /* Hold the caller's backing reference while tracked in live_imports / import_cache. */
++         darwin_tls_import.retain_fn(darwin_tls_import.backing_ctx);
++         struct darwin_live_import live = {
++            handle, iova, size, darwin_tls_import.backing_ctx, gpu_epoch, darwin_tls_import.release_fn, darwin_tls_import.key,
++         };
++         pthread_mutex_lock(&retire->lock);
++         const bool tracked = darwin_live_import_add_locked(retire, &live);
++         pthread_mutex_unlock(&retire->lock);
++         if (!tracked)
++            darwin_tls_import.release_fn(darwin_tls_import.backing_ctx);
++      }
+    }
+ 
+-   uint32_t gem_handle = (uint32_t)reply.handle;
++   uint32_t gem_handle = (uint32_t)handle;
+    struct tu_bo *bo = tu_device_lookup_bo(dev, gem_handle);
+    assert(bo && bo->gem_handle == 0);
+    *bo = (struct tu_bo) {
+@@ -1279,10 +2061,11 @@
+       .iova = iova,
+       .name = tu_debug_bos_add(dev, size, "host import"),
+       .refcnt = 1,
+-      .unique_id = reply.handle,
++      .unique_id = handle,
+    };
+-   bo->darwin_handle = reply.handle;
++   bo->darwin_handle = handle;
+    bo->darwin_token = 0;
++   bo->darwin_read_only = use_key && darwin_tls_import.key.access == 1u;
+    bo->map = pointer;
+    bo->never_unmap = true;
+    tu_dump_bo_init(dev, bo);
+@@ -1400,6 +2183,8 @@
+    TU_RMV(bo_destroy, dev, bo);
+ 
+    struct darwin_retire_state *retire = (struct darwin_retire_state *)dev->darwin_retire;
++   struct darwin_backing_ref *batch = NULL;
++   unsigned batch_count = 0;
+    pthread_mutex_lock(&retire->lock);
+    /* The BO structs live in a sparse array indexed by the handle: the entry is zeroed (marked free) here, before anything can hand the
+     * handle on. A reap below may put it in the BO cache, where another thread's darwin_bo_init takes it (darwin_cache_get) and fills
+@@ -1410,39 +2195,58 @@
+    const struct tu_bo gone = *bo;
+    memset(bo, 0, sizeof(*bo));
+    darwin_reap_locked(dev, retire);
+-   if (retire->count == retire->capacity && retire->failure == VK_SUCCESS) {
+-      /* The ring grows, its records in order from the head. */
+-      const unsigned capacity = retire->capacity ? retire->capacity * 2 : 64;
+-      struct darwin_retired_bo *entries = (struct darwin_retired_bo *)calloc(capacity, sizeof(*entries));
+-      if (entries) {
+-         for (unsigned i = 0; i < retire->count; ++i)
+-            entries[i] = retire->entries[(retire->head + i) % retire->capacity];
+-         free(retire->entries);
+-         retire->entries = entries;
+-         retire->capacity = capacity;
+-         retire->head = 0;
++
++   struct darwin_live_import live_import = {};
++   const bool had_live_import = darwin_live_import_take_locked(retire, gone.darwin_handle, &live_import);
++   pthread_mutex_lock(&dw.lock);
++   const uint32_t fence = dw.last_fence;
++   pthread_mutex_unlock(&dw.lock);
++
++   bool parked_import = false;
++   if (had_live_import && retire->failure == VK_SUCCESS) {
++      uint64_t cur_epoch = 0;
++      const bool invalidated = darwin_import_check_invalidation_locked(dev, retire, &cur_epoch);
++      if (!invalidated && cur_epoch != 0 && cur_epoch == live_import.gpu_epoch) {
++         parked_import = darwin_import_cache_put_locked(dev, retire, &live_import, fence);
++         if (parked_import) {
++            if (retire->count > 0)
++               darwin_reap_locked(dev, retire);
++            if (darwin_bo_cache_idle_trim_enabled() &&
++                (retire->import_cache_count > 0 || retire->cache_count > 0 || retire->count > 0))
++               darwin_arm_idle_trim_locked(retire);
++         }
+       }
+    }
+-   if (retire->count < retire->capacity) {
+-      pthread_mutex_lock(&dw.lock);
+-      uint32_t fence = dw.last_fence;
+-      pthread_mutex_unlock(&dw.lock);
+-      unsigned slot = (retire->head + retire->count) % retire->capacity;
+-      retire->entries[slot] = {gone.darwin_handle, gone.iova, gone.darwin_alloc_size ? gone.darwin_alloc_size : gone.size, gone.map,
+-                               gone.darwin_token, fence, gone.darwin_alloc_size != 0, gone.darwin_read_only};
+-      ++retire->count;
+-      ++retire->enqueued;
+-      if (darwin_reap_locked(dev, retire) == VK_SUCCESS && darwin_bo_cache_idle_trim_enabled()) {
+-         darwin_cache_trim(dev, retire);
+-         if (retire->cache_count > 0 || retire->count > 0)
+-            darwin_arm_idle_trim_locked(retire);
++
++   if (!parked_import) {
++      if (retire->count == retire->capacity && retire->failure == VK_SUCCESS)
++         (void)darwin_retire_grow_locked(retire);
++      if (retire->count < retire->capacity) {
++         unsigned slot = (retire->head + retire->count) % retire->capacity;
++         retire->entries[slot] = {gone.darwin_handle, gone.iova, gone.darwin_alloc_size ? gone.darwin_alloc_size : gone.size,
++                                  gone.map, gone.darwin_token, fence, gone.darwin_alloc_size != 0, gone.darwin_read_only,
++                                  had_live_import ? live_import.backing_ctx : 0,
++                                  had_live_import ? live_import.backing_release : NULL};
++         ++retire->count;
++         ++retire->enqueued;
++         if (darwin_reap_locked(dev, retire) == VK_SUCCESS && darwin_bo_cache_idle_trim_enabled()) {
++            darwin_cache_trim(dev, retire);
++            if (retire->cache_count > 0 || retire->import_cache_count > 0 || retire->count > 0)
++               darwin_arm_idle_trim_locked(retire);
++         }
++      } else {
++         if (had_live_import)
++            (void)darwin_live_import_add_locked(retire, &live_import);
++         if (retire->failure == VK_SUCCESS) {
++            /* No reusable range is reported on error. The kernel still owns the handle
++             * and view; connection teardown must drain them, even if this record cannot fit. */
++            retire->failure = vk_device_set_lost(&dev->vk, "deferred BO queue cannot grow; retaining native allocation");
++         }
+       }
+-   } else if (retire->failure == VK_SUCCESS) {
+-      /* No reusable range is reported on error. The kernel still owns the handle
+-       * and view; connection teardown must drain them, even if this record cannot fit. */
+-      retire->failure = vk_device_set_lost(&dev->vk, "deferred BO queue cannot grow; retaining native allocation");
+    }
++   darwin_backing_take_locked(retire, &batch, &batch_count);
+    pthread_mutex_unlock(&retire->lock);
++   darwin_backing_release_batch(batch, batch_count);
+ 
+    u_rwlock_rdunlock(&dev->dma_bo_lock);
+ }
+@@ -2375,6 +3179,9 @@
+    pthread_mutex_unlock(&darwin_stats_lock);
+    darwin_watch_memory_pressure();
+    retire->pressure_seen = p_atomic_read(&darwin_memory_pressure);
++   retire->import_pressure_seen = retire->pressure_seen;
++   retire->import_pid = (uint32_t)getpid();
++   retire->import_gpu_epoch = darwin_import_current_gpu_epoch();
+    /* M4.9 R2-1: Read status page BEFORE initial GetStatus so cached_fault_epoch <= GetStatus epoch. */
+    NativeAdrenoSharedStatus sp_init = {};
+    if (dw_read_shared_status(&sp_init) && !(sp_init.flags & NativeAdrenoStatusPoisoned)) {
+@@ -2408,10 +3215,36 @@
+       if (join_watcher)
+          pthread_join(retire->fence_watcher_thread, NULL);
+       pthread_cond_destroy(&retire->fence_watcher_cond);
++      /* Flush cached imports before closing the kernel connection so completed imports retire cleanly. */
++      struct darwin_backing_ref *pre_batch = NULL;
++      unsigned pre_count = 0;
++      pthread_mutex_lock(&retire->lock);
++      if (retire->failure == VK_SUCCESS && retire->import_cache_count > 0) {
++         darwin_import_cache_flush_locked(dev, retire, false);
++         darwin_reap_locked(dev, retire);
++      }
++      darwin_backing_take_locked(retire, &pre_batch, &pre_count);
++      pthread_mutex_unlock(&retire->lock);
++      darwin_backing_release_batch(pre_batch, pre_count);
+    }
+    /* Closing the connection makes the kernel drain the GPU and free every object this client created. */
+    dw_close_connection();
+    if (retire) {
++      /* Connection is closed and kernel drained every BO; release any remaining held backing refs safely. */
++      for (unsigned i = 0; i < retire->deferred_backing_count; ++i)
++         if (retire->deferred_backings[i].release)
++            retire->deferred_backings[i].release(retire->deferred_backings[i].ctx);
++      for (unsigned i = 0; i < retire->count; ++i) {
++         struct darwin_retired_bo *bo = &retire->entries[(retire->head + i) % retire->capacity];
++         if (bo->backing_release)
++            bo->backing_release(bo->backing_ctx);
++      }
++      for (unsigned i = 0; i < retire->import_cache_count; ++i)
++         if (retire->import_cache[i].backing_release)
++            retire->import_cache[i].backing_release(retire->import_cache[i].backing_ctx);
++      for (unsigned i = 0; i < retire->live_import_count; ++i)
++         if (retire->live_imports[i].backing_release)
++            retire->live_imports[i].backing_release(retire->live_imports[i].backing_ctx);
+       /* Some CreateDevice failure paths already destroyed the VMA heap/mutex.
+        * Never return ranges here: they are either gone or about to be destroyed. */
+       if (debug_get_bool_option("TU_DARWIN_RETIRE_TRACE", false))
+@@ -2423,6 +3256,9 @@
+       pthread_mutex_destroy(&retire->lock);
+       free(retire->entries);
+       free(retire->cache);
++      free(retire->live_imports);
++      free(retire->import_cache);
++      free(retire->deferred_backings);
+       vk_free(&dev->vk.alloc, retire);
+       dev->darwin_retire = NULL;
+    }
+@@ -2455,7 +3291,6 @@
+ }
+ 
+ /* Submissions of this process's devices the kernel ended at a hang or a fault (darwin_device_check_status). */
+-static uint32_t darwin_restarts;
+ extern "C" __attribute__((visibility("default"))) uint32_t tu_darwin_restarts(void);
+ extern "C" __attribute__((visibility("default"))) uint32_t
+ tu_darwin_restarts(void)

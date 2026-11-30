@@ -53,6 +53,10 @@ PATCHES = [ROOT / 'drivers/AdrenoMetal/bridge/patches' / name for name in [
     '0094-shared-depth-stencil-aspect-views.patch',
     '0095-native-split-depth-stencil-abi.patch',
     '0096-consumer-worker-start.patch',
+    '0097-runtime-n1-single-consumer.patch',
+    '0098-runtime-n3-block-reuse.patch',
+    '0099-runtime-n3-upload-ring.patch',
+    '0100-runtime-n2-pass-fusion-and-desc.patch',
 ]]
 
 

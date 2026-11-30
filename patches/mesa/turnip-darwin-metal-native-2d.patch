@@ -1,0 +1,3176 @@
+From ca4452fa013fb1ffe382e0db815b4c45b7adb8d6 Mon Sep 17 00:00:00 2001
+From: Jelly10086 <Oo40469600@outlook.com>
+Date: Tue, 1 Dec 2026 04:46:34 +0800
+Subject: [PATCH] turnip/darwin: add native 2D BGRA8 executor and per-queue
+ submission arbiter (N4.1)
+
+---
+ src/freedreno/vulkan/meson.build          |    2 +-
+ src/freedreno/vulkan/tu_darwin_arbiter.cc |  663 ++++++++
+ src/freedreno/vulkan/tu_darwin_arbiter.h  |  255 +++
+ src/freedreno/vulkan/tu_darwin_metal.cc   | 1805 +++++++++++++++++++++
+ src/freedreno/vulkan/tu_darwin_metal.h    |  395 +++++
+ 5 files changed, 3119 insertions(+), 1 deletion(-)
+ create mode 100644 src/freedreno/vulkan/tu_darwin_arbiter.cc
+ create mode 100644 src/freedreno/vulkan/tu_darwin_arbiter.h
+ create mode 100644 src/freedreno/vulkan/tu_darwin_metal.cc
+ create mode 100644 src/freedreno/vulkan/tu_darwin_metal.h
+
+diff --git a/src/freedreno/vulkan/meson.build b/src/freedreno/vulkan/meson.build
+index b544a9f..b2d274f 100644
+--- a/src/freedreno/vulkan/meson.build
++++ b/src/freedreno/vulkan/meson.build
+@@ -139,7 +139,7 @@ endif
+ 
+ if freedreno_kmds.contains('darwin')
+   tu_flags += '-DTU_HAS_DARWIN'
+-  libtu_files += files('tu_knl_darwin.cc', 'tu_builtin_cache.cc')
++  libtu_files += files('tu_knl_darwin.cc', 'tu_builtin_cache.cc', 'tu_darwin_arbiter.cc', 'tu_darwin_metal.cc')
+   tu_flags += '-DTU_BUILTIN_SOURCE_ID="' + get_option('tu-builtin-source-id') + '"'
+   if get_option('tu-builtin-pack-header') != ''
+     tu_flags += '-DTU_BUILTIN_PACK_HEADER="' + get_option('tu-builtin-pack-header') + '"'
+diff --git a/src/freedreno/vulkan/tu_darwin_arbiter.cc b/src/freedreno/vulkan/tu_darwin_arbiter.cc
+new file mode 100644
+index 0000000..a96eaea
+--- /dev/null
++++ b/src/freedreno/vulkan/tu_darwin_arbiter.cc
+@@ -0,0 +1,663 @@
++/*
++ * Copyright © 2026 UniXNU Project
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "tu_darwin_arbiter.h"
++
++#include <assert.h>
++#include <errno.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++
++#ifndef TU_DARWIN_ARBITER_STANDALONE
++#include "tu_queue.h"
++#endif
++
++bool
++tu_darwin_arbiter_env_enabled(void)
++{
++   /* Read lazily every call so late setenv() in deviceForPort() takes effect
++    * and toggling the switch off immediately disables the native path (N0 §3.6). */
++   const char *val = getenv("TU_DARWIN_NATIVE_2D");
++   return val != NULL && val[0] == '1' && val[1] == '\0';
++}
++
++static bool
++arbiter_take_pending_cancel_locked(struct tu_darwin_arbiter *arb, uint64_t ticket)
++{
++   if (arb->cancelled_pending_count == 0u)
++      return false;
++   for (uint32_t i = 0; i < TU_DARWIN_ARBITER_CANCEL_SLOTS; ++i) {
++      if (arb->cancelled_pending[i] == ticket) {
++         arb->cancelled_pending[i] = 0u;
++         arb->cancelled_pending_count--;
++         return true;
++      }
++   }
++   return false;
++}
++
++static bool
++arbiter_insert_pending_cancel_locked(struct tu_darwin_arbiter *arb, uint64_t ticket)
++{
++   for (uint32_t i = 0; i < TU_DARWIN_ARBITER_CANCEL_SLOTS; ++i) {
++      if (arb->cancelled_pending[i] == ticket)
++         return true;
++   }
++   for (uint32_t i = 0; i < TU_DARWIN_ARBITER_CANCEL_SLOTS; ++i) {
++      if (arb->cancelled_pending[i] == 0u) {
++         arb->cancelled_pending[i] = ticket;
++         arb->cancelled_pending_count++;
++         return true;
++      }
++   }
++   return false;
++}
++
++/* Advance completed_ticket past any contiguous pre-cancelled tickets. */
++static void
++arbiter_drain_cancelled_locked(struct tu_darwin_arbiter *arb)
++{
++   while (arb->cancelled_pending_count > 0u &&
++          arbiter_take_pending_cancel_locked(arb, arb->completed_ticket + 1u)) {
++      arb->completed_ticket++;
++   }
++}
++
++static void
++arbiter_compute_abstime_realtime(uint64_t timeout_ns, struct timespec *out)
++{
++   clock_gettime(CLOCK_REALTIME, out);
++   uint64_t add_sec = timeout_ns / 1000000000ull;
++   uint64_t add_nsec = timeout_ns % 1000000000ull;
++   uint64_t total_nsec = (uint64_t)out->tv_nsec + add_nsec;
++   out->tv_sec += (time_t)(add_sec + total_nsec / 1000000000ull);
++   out->tv_nsec = (long)(total_nsec % 1000000000ull);
++}
++
++int
++tu_darwin_arbiter_init(struct tu_darwin_arbiter *arb)
++{
++   if (!arb)
++      return TU_DARWIN_ARBITER_ERR_INVALID;
++   memset(arb, 0, sizeof(*arb));
++   if (pthread_mutex_init(&arb->lock, NULL) != 0)
++      return TU_DARWIN_ARBITER_ERR_INVALID;
++   if (pthread_cond_init(&arb->turn_cond, NULL) != 0) {
++      pthread_mutex_destroy(&arb->lock);
++      return TU_DARWIN_ARBITER_ERR_INVALID;
++   }
++   arb->initialized = true;
++   return TU_DARWIN_ARBITER_OK;
++}
++
++void
++tu_darwin_arbiter_fini(struct tu_darwin_arbiter *arb)
++{
++   if (!arb || !arb->initialized)
++      return;
++   pthread_cond_destroy(&arb->turn_cond);
++   pthread_mutex_destroy(&arb->lock);
++   arb->initialized = false;
++}
++
++int
++tu_darwin_arbiter_reserve(struct tu_darwin_arbiter *arb,
++                          uint32_t path,
++                          uint64_t *out_ticket)
++{
++   if (!arb || !arb->initialized || !out_ticket)
++      return TU_DARWIN_ARBITER_ERR_INVALID;
++   if (path != TU_DARWIN_ARBITER_PATH_M2V && path != TU_DARWIN_ARBITER_PATH_NATIVE)
++      return TU_DARWIN_ARBITER_ERR_INVALID;
++
++   if (path == TU_DARWIN_ARBITER_PATH_NATIVE && !tu_darwin_arbiter_env_enabled())
++      return TU_DARWIN_ARBITER_ERR_DISABLED;
++
++   pthread_mutex_lock(&arb->lock);
++   if (path == TU_DARWIN_ARBITER_PATH_NATIVE && arb->reset_disabled) {
++      pthread_mutex_unlock(&arb->lock);
++      return TU_DARWIN_ARBITER_ERR_GPU_RESET;
++   }
++   const uint64_t ticket = ++arb->next_ticket;
++   arb->tickets_issued++;
++   *out_ticket = ticket;
++   pthread_mutex_unlock(&arb->lock);
++   return TU_DARWIN_ARBITER_OK;
++}
++
++int
++tu_darwin_arbiter_wait_turn(struct tu_darwin_arbiter *arb,
++                            uint64_t ticket,
++                            uint32_t path,
++                            uint64_t timeout_ns)
++{
++   if (!arb || !arb->initialized || ticket == 0u)
++      return TU_DARWIN_ARBITER_ERR_INVALID;
++
++   struct timespec abstime = {};
++   const bool bounded = (timeout_ns != UINT64_MAX);
++   if (bounded && timeout_ns > 0u)
++      arbiter_compute_abstime_realtime(timeout_ns, &abstime);
++
++   pthread_mutex_lock(&arb->lock);
++   while (arb->completed_ticket < ticket &&
++          (arb->completed_ticket + 1u < ticket || arb->in_flight_ticket != 0u)) {
++      if (bounded && timeout_ns == 0u) {
++         /* Immediate timeout: record pre-turn cancel so later tickets never starve. */
++         if (!arbiter_insert_pending_cancel_locked(arb, ticket)) {
++            /* Table saturated: wait for our turn then immediately advance. */
++            pthread_cond_wait(&arb->turn_cond, &arb->lock);
++            continue;
++         }
++         arb->cancelled_tickets++;
++         arbiter_drain_cancelled_locked(arb);
++         pthread_cond_broadcast(&arb->turn_cond);
++         pthread_mutex_unlock(&arb->lock);
++         return TU_DARWIN_ARBITER_ERR_TIMEOUT;
++      }
++
++      int rc;
++      if (bounded)
++         rc = pthread_cond_timedwait(&arb->turn_cond, &arb->lock, &abstime);
++      else
++         rc = pthread_cond_wait(&arb->turn_cond, &arb->lock);
++
++      if (rc == ETIMEDOUT && arb->completed_ticket < ticket &&
++          (arb->completed_ticket + 1u < ticket || arb->in_flight_ticket != 0u)) {
++         if (arbiter_insert_pending_cancel_locked(arb, ticket)) {
++            arb->cancelled_tickets++;
++            arbiter_drain_cancelled_locked(arb);
++            pthread_cond_broadcast(&arb->turn_cond);
++            pthread_mutex_unlock(&arb->lock);
++            return TU_DARWIN_ARBITER_ERR_TIMEOUT;
++         }
++         /* If pending cancel table is full, fall through and finish waiting
++          * rather than leaking a permanently un-advancing ticket gap. */
++      }
++   }
++
++   if (arb->completed_ticket >= ticket) {
++      /* Ticket was already cancelled/completed before we took the turn. */
++      pthread_mutex_unlock(&arb->lock);
++      return TU_DARWIN_ARBITER_ERR_INVALID;
++   }
++
++   /* Our turn has arrived (completed_ticket + 1 == ticket).
++    * Re-check GPU reset & env for the native path in case a reset occurred
++    * while we waited for prior tickets to finish. */
++   if (path == TU_DARWIN_ARBITER_PATH_NATIVE &&
++       (arb->reset_disabled || !tu_darwin_arbiter_env_enabled())) {
++      const int err = arb->reset_disabled
++         ? TU_DARWIN_ARBITER_ERR_GPU_RESET
++         : TU_DARWIN_ARBITER_ERR_DISABLED;
++      arb->completed_ticket = ticket;
++      arb->cancelled_tickets++;
++      arbiter_drain_cancelled_locked(arb);
++      pthread_cond_broadcast(&arb->turn_cond);
++      pthread_mutex_unlock(&arb->lock);
++      return err;
++   }
++
++   arb->in_flight_ticket = ticket;
++   arb->active_path = path;
++   pthread_mutex_unlock(&arb->lock);
++   return TU_DARWIN_ARBITER_OK;
++}
++
++int
++tu_darwin_arbiter_acquire(struct tu_darwin_arbiter *arb,
++                          uint32_t path,
++                          uint64_t *out_ticket)
++{
++   uint64_t ticket = 0u;
++   int rc = tu_darwin_arbiter_reserve(arb, path, &ticket);
++   if (rc != TU_DARWIN_ARBITER_OK)
++      return rc;
++
++   rc = tu_darwin_arbiter_wait_turn(arb, ticket, path, UINT64_MAX);
++   if (rc != TU_DARWIN_ARBITER_OK)
++      return rc;
++
++   *out_ticket = ticket;
++   return TU_DARWIN_ARBITER_OK;
++}
++
++void
++tu_darwin_arbiter_release(struct tu_darwin_arbiter *arb,
++                          uint64_t ticket,
++                          uint32_t fence)
++{
++   if (!arb || !arb->initialized || ticket == 0u)
++      return;
++
++   pthread_mutex_lock(&arb->lock);
++   assert(arb->in_flight_ticket == ticket);
++   if (arb->in_flight_ticket == ticket) {
++      if (fence != 0u)
++         arb->last_submitted_fence = fence;
++      if (arb->active_path == TU_DARWIN_ARBITER_PATH_NATIVE)
++         arb->native_submits++;
++      else
++         arb->m2v_submits++;
++      arb->in_flight_ticket = 0u;
++      arb->completed_ticket = ticket;
++      arbiter_drain_cancelled_locked(arb);
++      pthread_cond_broadcast(&arb->turn_cond);
++   }
++   pthread_mutex_unlock(&arb->lock);
++}
++
++void
++tu_darwin_arbiter_cancel(struct tu_darwin_arbiter *arb,
++                         uint64_t ticket,
++                         uint32_t reason)
++{
++   (void)reason;
++   if (!arb || !arb->initialized || ticket == 0u)
++      return;
++
++   pthread_mutex_lock(&arb->lock);
++   if (ticket <= arb->completed_ticket) {
++      pthread_mutex_unlock(&arb->lock);
++      return;
++   }
++
++   if (arb->in_flight_ticket == ticket) {
++      /* In-flight ticket failed/cancelled: advance watermark immediately. */
++      arb->in_flight_ticket = 0u;
++      arb->completed_ticket = ticket;
++      arb->cancelled_tickets++;
++      arbiter_drain_cancelled_locked(arb);
++      pthread_cond_broadcast(&arb->turn_cond);
++      pthread_mutex_unlock(&arb->lock);
++      return;
++   }
++
++   if (arb->completed_ticket + 1u == ticket && arb->in_flight_ticket == 0u) {
++      /* Next ticket cancelled before wait_turn entered in-flight. */
++      arb->completed_ticket = ticket;
++      arb->cancelled_tickets++;
++      arbiter_drain_cancelled_locked(arb);
++      pthread_cond_broadcast(&arb->turn_cond);
++      pthread_mutex_unlock(&arb->lock);
++      return;
++   }
++
++   /* Ticket is still queued behind an earlier ticket: record in pending cancel set
++    * (or wait for our turn if the cancel table is transiently full). */
++   while (!arbiter_insert_pending_cancel_locked(arb, ticket)) {
++      if (arb->completed_ticket + 1u == ticket && arb->in_flight_ticket == 0u) {
++         arb->completed_ticket = ticket;
++         arb->cancelled_tickets++;
++         arbiter_drain_cancelled_locked(arb);
++         pthread_cond_broadcast(&arb->turn_cond);
++         pthread_mutex_unlock(&arb->lock);
++         return;
++      }
++      pthread_cond_wait(&arb->turn_cond, &arb->lock);
++   }
++   arb->cancelled_tickets++;
++   arbiter_drain_cancelled_locked(arb);
++   pthread_cond_broadcast(&arb->turn_cond);
++   pthread_mutex_unlock(&arb->lock);
++}
++
++void
++tu_darwin_arbiter_observe_retired_fence(struct tu_darwin_arbiter *arb,
++                                        uint32_t retired_fence)
++{
++   if (!arb || !arb->initialized || retired_fence == 0u)
++      return;
++
++   pthread_mutex_lock(&arb->lock);
++   if (arb->last_observed_retired_fence == 0u ||
++       tu_darwin_fence_reached(retired_fence, arb->last_observed_retired_fence)) {
++      arb->last_observed_retired_fence = retired_fence;
++   }
++   pthread_mutex_unlock(&arb->lock);
++}
++
++void
++tu_darwin_arbiter_notify_gpu_reset(struct tu_darwin_arbiter *arb,
++                                   uint64_t fault_epoch)
++{
++   if (!arb || !arb->initialized)
++      return;
++
++   pthread_mutex_lock(&arb->lock);
++   arb->reset_disabled = true;
++   if (fault_epoch > arb->reset_epoch)
++      arb->reset_epoch = fault_epoch;
++   else
++      arb->reset_epoch++;
++   arb->reset_disables++;
++   pthread_cond_broadcast(&arb->turn_cond);
++   pthread_mutex_unlock(&arb->lock);
++}
++
++bool
++tu_darwin_arbiter_requalify(struct tu_darwin_arbiter *arb,
++                            uint64_t expected_reset_epoch)
++{
++   if (!arb || !arb->initialized)
++      return false;
++
++   bool ok = false;
++   pthread_mutex_lock(&arb->lock);
++   if (arb->reset_disabled && arb->reset_epoch == expected_reset_epoch) {
++      arb->reset_disabled = false;
++      arb->requalifications++;
++      ok = true;
++   } else if (!arb->reset_disabled && arb->reset_epoch == expected_reset_epoch) {
++      ok = true;
++   }
++   pthread_mutex_unlock(&arb->lock);
++   return ok;
++}
++
++bool
++tu_darwin_arbiter_is_native_allowed(struct tu_darwin_arbiter *arb)
++{
++   if (!arb || !arb->initialized)
++      return false;
++   if (!tu_darwin_arbiter_env_enabled())
++      return false;
++
++   pthread_mutex_lock(&arb->lock);
++   const bool allowed = !arb->reset_disabled;
++   pthread_mutex_unlock(&arb->lock);
++   return allowed;
++}
++
++void
++tu_darwin_arbiter_get_stats(struct tu_darwin_arbiter *arb,
++                            struct tu_darwin_arbiter_stats *out)
++{
++   if (!out)
++      return;
++   memset(out, 0, sizeof(*out));
++   if (!arb || !arb->initialized)
++      return;
++
++   pthread_mutex_lock(&arb->lock);
++   out->tickets_issued = arb->tickets_issued;
++   out->m2v_submits = arb->m2v_submits;
++   out->native_submits = arb->native_submits;
++   out->cancelled_tickets = arb->cancelled_tickets;
++   out->reset_disables = arb->reset_disables;
++   out->requalifications = arb->requalifications;
++   out->completed_ticket = arb->completed_ticket;
++   out->reset_epoch = arb->reset_epoch;
++   out->last_submitted_fence = arb->last_submitted_fence;
++   out->last_observed_retired_fence = arb->last_observed_retired_fence;
++   out->reset_disabled = arb->reset_disabled ? 1u : 0u;
++   pthread_mutex_unlock(&arb->lock);
++}
++
++/* ---- Per-device / per-kernel-queue registry ---- */
++
++#define TU_DARWIN_ARBITER_MAX_QUEUES  32u
++#define TU_DARWIN_ARBITER_MAX_DEVICES 16u
++
++struct tu_darwin_arbiter_queue_entry {
++   bool in_use;
++   struct tu_device *dev;
++   uint32_t kernel_queue_id;
++   struct tu_darwin_arbiter arbiter;
++};
++
++struct tu_darwin_arbiter_device_entry {
++   bool in_use;
++   struct tu_device *dev;
++   bool has_backend;
++   struct tu_darwin_arbiter_backend_ops backend;
++   bool reset_latched;
++   uint64_t reset_epoch;
++};
++
++static pthread_mutex_t g_registry_lock = PTHREAD_MUTEX_INITIALIZER;
++static struct tu_darwin_arbiter_queue_entry g_queue_arbiters[TU_DARWIN_ARBITER_MAX_QUEUES];
++static struct tu_darwin_arbiter_device_entry g_device_backends[TU_DARWIN_ARBITER_MAX_DEVICES];
++
++struct tu_darwin_arbiter *
++tu_darwin_arbiter_for_device_queue(struct tu_device *dev,
++                                   uint32_t kernel_queue_id)
++{
++   if (!dev)
++      return NULL;
++
++   pthread_mutex_lock(&g_registry_lock);
++   int free_idx = -1;
++   for (uint32_t i = 0; i < TU_DARWIN_ARBITER_MAX_QUEUES; ++i) {
++      if (g_queue_arbiters[i].in_use) {
++         if (g_queue_arbiters[i].dev == dev &&
++             g_queue_arbiters[i].kernel_queue_id == kernel_queue_id) {
++            struct tu_darwin_arbiter *found = &g_queue_arbiters[i].arbiter;
++            pthread_mutex_unlock(&g_registry_lock);
++            return found;
++         }
++      } else if (free_idx < 0) {
++         free_idx = (int)i;
++      }
++   }
++
++   if (free_idx < 0) {
++      pthread_mutex_unlock(&g_registry_lock);
++      return NULL;
++   }
++
++   struct tu_darwin_arbiter_queue_entry *e = &g_queue_arbiters[free_idx];
++   if (tu_darwin_arbiter_init(&e->arbiter) != TU_DARWIN_ARBITER_OK) {
++      pthread_mutex_unlock(&g_registry_lock);
++      return NULL;
++   }
++   e->dev = dev;
++   e->kernel_queue_id = kernel_queue_id;
++   e->in_use = true;
++
++   /* Inherit any latched device-level GPU reset state. */
++   for (uint32_t i = 0; i < TU_DARWIN_ARBITER_MAX_DEVICES; ++i) {
++      if (g_device_backends[i].in_use && g_device_backends[i].dev == dev &&
++          g_device_backends[i].reset_latched) {
++         tu_darwin_arbiter_notify_gpu_reset(&e->arbiter,
++                                            g_device_backends[i].reset_epoch);
++         break;
++      }
++   }
++
++   pthread_mutex_unlock(&g_registry_lock);
++   return &e->arbiter;
++}
++
++struct tu_darwin_arbiter *
++tu_darwin_arbiter_for_queue(struct tu_queue *queue)
++{
++#ifndef TU_DARWIN_ARBITER_STANDALONE
++   if (!queue || !queue->device)
++      return NULL;
++   return tu_darwin_arbiter_for_device_queue(queue->device, queue->msm_queue_id);
++#else
++   (void)queue;
++   return NULL;
++#endif
++}
++
++int
++tu_darwin_arbiter_queue_acquire(struct tu_queue *queue,
++                                uint32_t path,
++                                uint64_t *out_ticket)
++{
++   struct tu_darwin_arbiter *arb = tu_darwin_arbiter_for_queue(queue);
++   if (!arb)
++      return TU_DARWIN_ARBITER_ERR_INVALID;
++   return tu_darwin_arbiter_acquire(arb, path, out_ticket);
++}
++
++void
++tu_darwin_arbiter_queue_release(struct tu_queue *queue,
++                                uint64_t ticket,
++                                uint32_t fence)
++{
++   struct tu_darwin_arbiter *arb = tu_darwin_arbiter_for_queue(queue);
++   if (arb)
++      tu_darwin_arbiter_release(arb, ticket, fence);
++}
++
++void
++tu_darwin_arbiter_queue_cancel(struct tu_queue *queue,
++                               uint64_t ticket,
++                               uint32_t reason)
++{
++   struct tu_darwin_arbiter *arb = tu_darwin_arbiter_for_queue(queue);
++   if (arb)
++      tu_darwin_arbiter_cancel(arb, ticket, reason);
++}
++
++void
++tu_darwin_arbiter_register_backend(struct tu_device *dev,
++                                   const struct tu_darwin_arbiter_backend_ops *ops)
++{
++   if (!dev)
++      return;
++
++   pthread_mutex_lock(&g_registry_lock);
++   int idx = -1;
++   for (uint32_t i = 0; i < TU_DARWIN_ARBITER_MAX_DEVICES; ++i) {
++      if (g_device_backends[i].in_use && g_device_backends[i].dev == dev) {
++         idx = (int)i;
++         break;
++      }
++      if (!g_device_backends[i].in_use && idx < 0)
++         idx = (int)i;
++   }
++   if (idx >= 0) {
++      struct tu_darwin_arbiter_device_entry *d = &g_device_backends[idx];
++      if (!d->in_use) {
++         memset(d, 0, sizeof(*d));
++         d->in_use = true;
++         d->dev = dev;
++      }
++      if (ops) {
++         d->backend = *ops;
++         d->has_backend = true;
++      } else {
++         memset(&d->backend, 0, sizeof(d->backend));
++         d->has_backend = false;
++      }
++   }
++   pthread_mutex_unlock(&g_registry_lock);
++}
++
++const struct tu_darwin_arbiter_backend_ops *
++tu_darwin_arbiter_get_backend(struct tu_device *dev)
++{
++   if (!dev)
++      return NULL;
++
++   pthread_mutex_lock(&g_registry_lock);
++   const struct tu_darwin_arbiter_backend_ops *ret = NULL;
++   for (uint32_t i = 0; i < TU_DARWIN_ARBITER_MAX_DEVICES; ++i) {
++      if (g_device_backends[i].in_use && g_device_backends[i].dev == dev &&
++          g_device_backends[i].has_backend) {
++         ret = &g_device_backends[i].backend;
++         break;
++      }
++   }
++   pthread_mutex_unlock(&g_registry_lock);
++   return ret;
++}
++
++void
++tu_darwin_arbiter_device_notify_reset(struct tu_device *dev,
++                                      uint64_t fault_epoch)
++{
++   if (!dev)
++      return;
++
++   pthread_mutex_lock(&g_registry_lock);
++   int dev_idx = -1;
++   for (uint32_t i = 0; i < TU_DARWIN_ARBITER_MAX_DEVICES; ++i) {
++      if (g_device_backends[i].in_use && g_device_backends[i].dev == dev) {
++         dev_idx = (int)i;
++         break;
++      }
++      if (!g_device_backends[i].in_use && dev_idx < 0)
++         dev_idx = (int)i;
++   }
++   if (dev_idx >= 0) {
++      struct tu_darwin_arbiter_device_entry *d = &g_device_backends[dev_idx];
++      if (!d->in_use) {
++         memset(d, 0, sizeof(*d));
++         d->in_use = true;
++         d->dev = dev;
++      }
++      d->reset_latched = true;
++      if (fault_epoch > d->reset_epoch)
++         d->reset_epoch = fault_epoch;
++      else
++         d->reset_epoch++;
++      fault_epoch = d->reset_epoch;
++   }
++   for (uint32_t i = 0; i < TU_DARWIN_ARBITER_MAX_QUEUES; ++i) {
++      if (g_queue_arbiters[i].in_use && g_queue_arbiters[i].dev == dev)
++         tu_darwin_arbiter_notify_gpu_reset(&g_queue_arbiters[i].arbiter, fault_epoch);
++   }
++   pthread_mutex_unlock(&g_registry_lock);
++}
++
++bool
++tu_darwin_arbiter_device_requalify(struct tu_device *dev,
++                                   uint32_t kernel_queue_id,
++                                   uint64_t expected_reset_epoch)
++{
++   if (!dev)
++      return false;
++
++   bool ok = false;
++   pthread_mutex_lock(&g_registry_lock);
++   for (uint32_t i = 0; i < TU_DARWIN_ARBITER_MAX_QUEUES; ++i) {
++      if (g_queue_arbiters[i].in_use &&
++          g_queue_arbiters[i].dev == dev &&
++          g_queue_arbiters[i].kernel_queue_id == kernel_queue_id) {
++         ok = tu_darwin_arbiter_requalify(&g_queue_arbiters[i].arbiter,
++                                          expected_reset_epoch);
++         break;
++      }
++   }
++   if (ok) {
++      for (uint32_t i = 0; i < TU_DARWIN_ARBITER_MAX_DEVICES; ++i) {
++         if (g_device_backends[i].in_use && g_device_backends[i].dev == dev &&
++             g_device_backends[i].reset_epoch == expected_reset_epoch) {
++            g_device_backends[i].reset_latched = false;
++            break;
++         }
++      }
++   }
++   pthread_mutex_unlock(&g_registry_lock);
++   return ok;
++}
++
++void
++tu_darwin_arbiter_device_finish(struct tu_device *dev)
++{
++   if (!dev)
++      return;
++
++   pthread_mutex_lock(&g_registry_lock);
++   for (uint32_t i = 0; i < TU_DARWIN_ARBITER_MAX_QUEUES; ++i) {
++      if (g_queue_arbiters[i].in_use && g_queue_arbiters[i].dev == dev) {
++         tu_darwin_arbiter_fini(&g_queue_arbiters[i].arbiter);
++         g_queue_arbiters[i].in_use = false;
++         g_queue_arbiters[i].dev = NULL;
++      }
++   }
++   for (uint32_t i = 0; i < TU_DARWIN_ARBITER_MAX_DEVICES; ++i) {
++      if (g_device_backends[i].in_use && g_device_backends[i].dev == dev) {
++         memset(&g_device_backends[i], 0, sizeof(g_device_backends[i]));
++      }
++   }
++   pthread_mutex_unlock(&g_registry_lock);
++}
+diff --git a/src/freedreno/vulkan/tu_darwin_arbiter.h b/src/freedreno/vulkan/tu_darwin_arbiter.h
+new file mode 100644
+index 0000000..4e0f80c
+--- /dev/null
++++ b/src/freedreno/vulkan/tu_darwin_arbiter.h
+@@ -0,0 +1,255 @@
++/*
++ * Copyright © 2026 UniXNU Project
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef TU_DARWIN_ARBITER_H
++#define TU_DARWIN_ARBITER_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <pthread.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct tu_device;
++struct tu_queue;
++struct vk_sync_wait;
++struct vk_sync_signal;
++
++/* Submission path identifiers for the per-kernel-queue arbiter. */
++enum tu_darwin_arbiter_path {
++   TU_DARWIN_ARBITER_PATH_M2V    = 0u,
++   TU_DARWIN_ARBITER_PATH_NATIVE = 1u,
++};
++
++/* Return codes for arbiter operations. */
++enum tu_darwin_arbiter_status {
++   TU_DARWIN_ARBITER_OK            =  0,
++   TU_DARWIN_ARBITER_ERR_DISABLED  =  1, /* TU_DARWIN_NATIVE_2D is unset or 0 */
++   TU_DARWIN_ARBITER_ERR_GPU_RESET =  2, /* disabled after GPU reset until requalified */
++   TU_DARWIN_ARBITER_ERR_INVALID   = -1,
++   TU_DARWIN_ARBITER_ERR_TIMEOUT   = -2,
++};
++
++/* Cancellation reasons for advancing the completion watermark without starving later tickets. */
++enum tu_darwin_arbiter_cancel_reason {
++   TU_DARWIN_ARBITER_CANCEL_SUBMIT_ERR = 1u,
++   TU_DARWIN_ARBITER_CANCEL_PRE_SUBMIT = 2u,
++   TU_DARWIN_ARBITER_CANCEL_GPU_RESET  = 3u,
++   TU_DARWIN_ARBITER_CANCEL_TIMEOUT    = 4u,
++};
++
++/* Access flags mirroring NativeAdrenoAbiSubmitAccess (Method 19). */
++enum tu_darwin_arbiter_access_flags {
++   TU_DARWIN_ARBITER_ACCESS_READ  = 1u << 0,
++   TU_DARWIN_ARBITER_ACCESS_WRITE = 1u << 1,
++};
++
++struct tu_darwin_arbiter_ib {
++   uint64_t handle;
++   uint64_t iova;
++   uint64_t bytes;
++};
++
++struct tu_darwin_arbiter_access {
++   uint64_t handle;
++   uint32_t offset_pages;
++   uint32_t page_count;
++   uint32_t flags; /* TU_DARWIN_ARBITER_ACCESS_* */
++   uint32_t reserved;
++   uint64_t cpu_tag;
++};
++
++/* Backend callbacks registered by tu_knl_darwin.cc (or mocked in host unit tests).
++ * All submit/fence callbacks MUST NOT be invoked while holding arbiter->lock. */
++struct tu_darwin_arbiter_backend_ops {
++   /* Submit IBs via Method 19 (NativeAdrenoMethodSubmitManifest) and note fence.
++    * Returns 0 (VK_SUCCESS) on success, negative/nonzero VkResult on failure. */
++   int32_t (*submit_ib)(struct tu_queue *queue,
++                        const struct tu_darwin_arbiter_ib *ibs,
++                        uint32_t ib_count,
++                        const struct tu_darwin_arbiter_access *accesses,
++                        uint32_t access_count,
++                        bool manifest_complete,
++                        uint64_t manifest_seq,
++                        uint32_t *out_fence);
++
++   /* Non-blocking query of the latest GPU-retired fence (shared status page). */
++   bool (*query_retired_fence)(struct tu_device *dev, uint32_t *out_retired_fence);
++
++   /* Blocking wait for a kernel fence (called WITHOUT arbiter->lock held). */
++   int32_t (*wait_fence)(struct tu_device *dev, uint32_t fence, uint64_t timeout_ns);
++
++   /* Non-blocking check whether all vk_sync waits are already committed/signaled.
++    * Returns false (fail-closed) if any wait is uncommitted (DARWIN_SYNC_UNSIGNALED). */
++   bool (*check_waits_committed)(struct tu_device *dev,
++                                 const struct vk_sync_wait *waits,
++                                 uint32_t wait_count);
++
++   /* Publish kernel fence to vk_sync signals and broadcast timeline_cond under submit_mutex. */
++   void (*publish_signals)(struct tu_device *dev,
++                           const struct vk_sync_signal *signals,
++                           uint32_t signal_count,
++                           uint32_t fence);
++};
++
++struct tu_darwin_arbiter_stats {
++   uint64_t tickets_issued;
++   uint64_t m2v_submits;
++   uint64_t native_submits;
++   uint64_t cancelled_tickets;
++   uint64_t reset_disables;
++   uint64_t requalifications;
++   uint64_t completed_ticket;
++   uint64_t reset_epoch;
++   uint32_t last_submitted_fence;
++   uint32_t last_observed_retired_fence;
++   uint32_t reset_disabled;
++   uint32_t reserved;
++};
++
++/* Fixed-size open-addressed set of pre-turn cancelled tickets so out-of-order
++ * cancellation never starves later tickets when advancing completed_ticket. */
++#define TU_DARWIN_ARBITER_CANCEL_SLOTS 128u
++
++/* One arbiter per kernel queue.
++ *
++ * Locking discipline (N0 §3.4):
++ * - `lock` is a LEAF mutex. It is NEVER held across Method 19 submission,
++ *   fence waits, vk_sync waits, or `dev->submit_mutex`.
++ * - Ticket turns (`completed_ticket + 1 == ticket`) serialize Method 19
++ *   submissions and fence publication in strict monotonic ticket order while
++ *   allowing other threads to reserve tickets, observe retired fences, or
++ *   record GPU resets concurrently without blocking on I/O.
++ */
++struct tu_darwin_arbiter {
++   pthread_mutex_t lock;
++   pthread_cond_t turn_cond;
++   bool initialized;
++
++   uint64_t next_ticket;
++   uint64_t completed_ticket;
++   uint64_t in_flight_ticket;
++   uint32_t active_path;
++
++   uint32_t last_submitted_fence;
++   uint32_t last_observed_retired_fence;
++
++   bool reset_disabled;
++   uint64_t reset_epoch;
++
++   /* Statistics */
++   uint64_t tickets_issued;
++   uint64_t m2v_submits;
++   uint64_t native_submits;
++   uint64_t cancelled_tickets;
++   uint64_t reset_disables;
++   uint64_t requalifications;
++
++   /* Out-of-order pre-turn cancelled ticket ring (0 = empty). */
++   uint64_t cancelled_pending[TU_DARWIN_ARBITER_CANCEL_SLOTS];
++   uint32_t cancelled_pending_count;
++};
++
++/* Wrap-safe monotonic 32-bit fence comparison (target == 0 is always reached). */
++static inline bool
++tu_darwin_fence_reached(uint32_t observed, uint32_t target)
++{
++   if (target == 0u)
++      return true;
++   return (int32_t)(observed - target) >= 0;
++}
++
++/* Lazy read of TU_DARWIN_NATIVE_2D (never cached in a load-time static).
++ * Returns true strictly when TU_DARWIN_NATIVE_2D is set to "1". */
++bool tu_darwin_arbiter_env_enabled(void);
++
++/* Standalone arbiter lifecycle (also usable directly in host unit tests). */
++int tu_darwin_arbiter_init(struct tu_darwin_arbiter *arb);
++void tu_darwin_arbiter_fini(struct tu_darwin_arbiter *arb);
++
++/* Two-phase ticket API: reserve assigns a monotonic ticket without waiting;
++ * wait_turn waits until completed_ticket + 1 == ticket (releasing lock while waiting). */
++int tu_darwin_arbiter_reserve(struct tu_darwin_arbiter *arb,
++                              uint32_t path,
++                              uint64_t *out_ticket);
++int tu_darwin_arbiter_wait_turn(struct tu_darwin_arbiter *arb,
++                                uint64_t ticket,
++                                uint32_t path,
++                                uint64_t timeout_ns);
++
++/* Convenience acquire = reserve + wait_turn(UINT64_MAX).
++ * Returns TU_DARWIN_ARBITER_OK with `arb->lock` UNLOCKED and this caller owning
++ * the unique in-flight submission turn for `ticket`. */
++int tu_darwin_arbiter_acquire(struct tu_darwin_arbiter *arb,
++                              uint32_t path,
++                              uint64_t *out_ticket);
++
++/* Complete the in-flight ticket, record the issued kernel fence, advance the
++ * completion watermark (skipping any pre-cancelled subsequent tickets), and
++ * wake the next waiting ticket. */
++void tu_darwin_arbiter_release(struct tu_darwin_arbiter *arb,
++                               uint64_t ticket,
++                               uint32_t fence);
++
++/* Cancel an in-flight OR pre-turn ticket and advance the completion watermark
++ * so later tickets never starve. */
++void tu_darwin_arbiter_cancel(struct tu_darwin_arbiter *arb,
++                              uint64_t ticket,
++                              uint32_t reason);
++
++/* Record latest observed GPU-retired fence (monotonic). */
++void tu_darwin_arbiter_observe_retired_fence(struct tu_darwin_arbiter *arb,
++                                             uint32_t retired_fence);
++
++/* Disable native path on GPU reset/hang until explicitly requalified. */
++void tu_darwin_arbiter_notify_gpu_reset(struct tu_darwin_arbiter *arb,
++                                        uint64_t fault_epoch);
++
++/* Explicitly re-qualify native path after a GPU reset.
++ * Succeeds only if expected_reset_epoch matches the current reset_epoch (ABA-safe). */
++bool tu_darwin_arbiter_requalify(struct tu_darwin_arbiter *arb,
++                                 uint64_t expected_reset_epoch);
++
++/* Query whether native path is currently allowed (env enabled && !reset_disabled). */
++bool tu_darwin_arbiter_is_native_allowed(struct tu_darwin_arbiter *arb);
++
++void tu_darwin_arbiter_get_stats(struct tu_darwin_arbiter *arb,
++                                 struct tu_darwin_arbiter_stats *out);
++
++/* Per-kernel-queue & per-device registry (keyed by (dev, queue->msm_queue_id)).
++ * Avoids mutating struct tu_queue / struct tu_device headers owned elsewhere. */
++struct tu_darwin_arbiter *tu_darwin_arbiter_for_queue(struct tu_queue *queue);
++struct tu_darwin_arbiter *tu_darwin_arbiter_for_device_queue(struct tu_device *dev,
++                                                             uint32_t kernel_queue_id);
++
++int tu_darwin_arbiter_queue_acquire(struct tu_queue *queue,
++                                    uint32_t path,
++                                    uint64_t *out_ticket);
++void tu_darwin_arbiter_queue_release(struct tu_queue *queue,
++                                     uint64_t ticket,
++                                     uint32_t fence);
++void tu_darwin_arbiter_queue_cancel(struct tu_queue *queue,
++                                    uint64_t ticket,
++                                    uint32_t reason);
++
++void tu_darwin_arbiter_register_backend(struct tu_device *dev,
++                                        const struct tu_darwin_arbiter_backend_ops *ops);
++const struct tu_darwin_arbiter_backend_ops *tu_darwin_arbiter_get_backend(struct tu_device *dev);
++
++void tu_darwin_arbiter_device_notify_reset(struct tu_device *dev,
++                                           uint64_t fault_epoch);
++bool tu_darwin_arbiter_device_requalify(struct tu_device *dev,
++                                        uint32_t kernel_queue_id,
++                                        uint64_t expected_reset_epoch);
++void tu_darwin_arbiter_device_finish(struct tu_device *dev);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* TU_DARWIN_ARBITER_H */
+diff --git a/src/freedreno/vulkan/tu_darwin_metal.cc b/src/freedreno/vulkan/tu_darwin_metal.cc
+new file mode 100644
+index 0000000..722e50d
+--- /dev/null
++++ b/src/freedreno/vulkan/tu_darwin_metal.cc
+@@ -0,0 +1,1805 @@
++/*
++ * Copyright © 2026 UniXNU Project
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "tu_darwin_metal.h"
++#include "tu_darwin_arbiter.h"
++
++#include <assert.h>
++#include <math.h>
++#include <pthread.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "tu_cmd_buffer.h"
++#include "tu_cs.h"
++#include "tu_device.h"
++#include "tu_formats.h"
++#include "tu_image.h"
++#include "tu_knl.h"
++#include "tu_pipeline.h"
++#include "tu_queue.h"
++#include "tu_shader.h"
++
++#include "common/freedreno_gpu_event.h"
++#include "fdl/fd6_format_table.h"
++#include "ir3/ir3_compiler.h"
++#include "ir3/ir3_nir.h"
++#include "ir3/ir3_shader.h"
++#include "nir/nir_builder.h"
++#include "util/u_math.h"
++#include "vulkan/runtime/vk_sync.h"
++
++/* ============================================================================
++ * 1. MetalPipelineLayout v1 validation (N0 §3.2)
++ * ============================================================================ */
++
++static bool
++validate_binding_entry(uint16_t entry, uint8_t allowed_kind_mask)
++{
++   if (entry == TU_DARWIN_METAL_BINDING_UNBOUND)
++      return true;
++   const uint8_t binding = tu_darwin_metal_binding_index(entry);
++   const uint8_t set = tu_darwin_metal_binding_set(entry);
++   const uint8_t kind = tu_darwin_metal_binding_kind(entry);
++   if (binding > TU_DARWIN_METAL_BINDING_MAX_INDEX)
++      return false;
++   if (set > TU_DARWIN_METAL_BINDING_MAX_SET)
++      return false;
++   if (kind > TU_DARWIN_METAL_KIND_MAX)
++      return false;
++   if (((1u << kind) & allowed_kind_mask) == 0u)
++      return false;
++   /* Dynamic offsets are only meaningful for UBO/SSBO descriptors. */
++   if (tu_darwin_metal_binding_has_dynamic_offset(entry) &&
++       kind != TU_DARWIN_METAL_KIND_UBO && kind != TU_DARWIN_METAL_KIND_SSBO)
++      return false;
++   return true;
++}
++
++extern "C" __attribute__((visibility("default"))) bool
++tu_darwin_metal_validate_pipeline_layout(const MetalPipelineLayout *layout,
++                                         uint64_t expected_translator_abi)
++{
++   if (!layout)
++      return false;
++   if (layout->version != TU_DARWIN_METAL_PIPELINE_LAYOUT_VERSION)
++      return false;
++   if ((layout->flags & ~TU_DARWIN_METAL_LAYOUT_KNOWN_FLAGS) != 0u)
++      return false;
++   if (layout->reserved != 0u || layout->pad_tail != 0u)
++      return false;
++   if (expected_translator_abi != 0u &&
++       layout->translator_abi != expected_translator_abi)
++      return false;
++   if (layout->translator_abi == 0u)
++      return false;
++   if ((layout->push_constant_stages & ~TU_DARWIN_METAL_PUSH_KNOWN_STAGES) != 0u)
++      return false;
++   if (layout->push_constant_bytes > 0u && layout->push_constant_stages == 0u)
++      return false;
++   if ((layout->push_constant_bytes & 3u) != 0u || layout->push_constant_bytes > 256u)
++      return false;
++
++   const uint8_t buf_kinds =
++      (uint8_t)((1u << TU_DARWIN_METAL_KIND_UBO) | (1u << TU_DARWIN_METAL_KIND_SSBO));
++   const uint8_t tex_kinds =
++      (uint8_t)((1u << TU_DARWIN_METAL_KIND_SAMPLED_IMG) | (1u << TU_DARWIN_METAL_KIND_STORAGE_IMG));
++   const uint8_t samp_kinds = (uint8_t)(1u << TU_DARWIN_METAL_KIND_SAMPLER);
++
++   for (uint32_t i = 0; i < TU_DARWIN_METAL_VS_BUFFER_SLOTS; ++i) {
++      if (!validate_binding_entry(layout->vs_buffer[i], buf_kinds))
++         return false;
++   }
++   for (uint32_t i = 0; i < TU_DARWIN_METAL_FS_BUFFER_SLOTS; ++i) {
++      if (!validate_binding_entry(layout->fs_buffer[i], buf_kinds))
++         return false;
++   }
++   for (uint32_t i = 0; i < TU_DARWIN_METAL_FS_TEXTURE_SLOTS; ++i) {
++      if (!validate_binding_entry(layout->fs_texture[i], tex_kinds))
++         return false;
++   }
++   for (uint32_t i = 0; i < TU_DARWIN_METAL_FS_SAMPLER_SLOTS; ++i) {
++      if (!validate_binding_entry(layout->fs_sampler[i], samp_kinds))
++         return false;
++   }
++   return true;
++}
++
++/* ============================================================================
++ * 2. Per-device Native 2D state: Fence-Retired Ring + Lazy Tinted FS Shader
++ * ============================================================================ */
++
++static constexpr uint32_t NATIVE2D_RING_SLOTS = 8u;
++static constexpr uint32_t NATIVE2D_CS_BO_BYTES = 128u * 1024u;   /* 32K dwords */
++static constexpr uint32_t NATIVE2D_DESC_BO_BYTES = 128u * 1024u; /* 32K dwords */
++static constexpr uint32_t NATIVE2D_MAX_MANIFEST_ACCESSES = 40u;
++static constexpr uint32_t NATIVE2D_MAX_DEVICES = 16u;
++
++struct native2d_ring_slot {
++   struct tu_bo *cs_bo;
++   struct tu_bo *desc_bo;
++   uint32_t retire_fence;
++   bool in_use;
++};
++
++struct native2d_device_ctx {
++   bool in_use;
++   struct tu_device *dev;
++   pthread_mutex_t lock;
++
++   /* Fence-retired CS & descriptor BO ring (N0 §3.4). */
++   struct native2d_ring_slot slots[NATIVE2D_RING_SLOTS];
++   uint32_t next_slot_hint;
++   uint64_t manifest_seq;
++
++   /* Lazily compiled IR3 tinted-blit FS shader (tex2d * fs_const[0]). */
++   bool tint_attempted;
++   struct ir3_shader *tint_fs_shader;
++   struct ir3_shader_variant *tint_fs_variant;
++   struct tu_bo *tint_fs_bo;
++   uint64_t tint_fs_iova;
++
++   /* Telemetry counters */
++   uint64_t fallback_disabled;
++   uint64_t fallback_gpu_reset;
++   uint64_t fallback_abi;
++   uint64_t fallback_cap;
++   uint64_t fallback_unsynced_wait;
++   uint64_t fallback_no_backend;
++   uint64_t ring_reclaims;
++   uint64_t ring_waits;
++};
++
++static pthread_mutex_t g_ctx_table_lock = PTHREAD_MUTEX_INITIALIZER;
++static struct native2d_device_ctx g_device_ctxs[NATIVE2D_MAX_DEVICES];
++
++static struct native2d_device_ctx *
++native2d_get_device_ctx(struct tu_device *dev, bool create)
++{
++   if (!dev)
++      return NULL;
++
++   pthread_mutex_lock(&g_ctx_table_lock);
++   int free_idx = -1;
++   for (uint32_t i = 0; i < NATIVE2D_MAX_DEVICES; ++i) {
++      if (g_device_ctxs[i].in_use) {
++         if (g_device_ctxs[i].dev == dev) {
++            pthread_mutex_unlock(&g_ctx_table_lock);
++            return &g_device_ctxs[i];
++         }
++      } else if (free_idx < 0) {
++         free_idx = (int)i;
++      }
++   }
++
++   if (!create || free_idx < 0) {
++      pthread_mutex_unlock(&g_ctx_table_lock);
++      return NULL;
++   }
++
++   struct native2d_device_ctx *ctx = &g_device_ctxs[free_idx];
++   memset(ctx, 0, sizeof(*ctx));
++   if (pthread_mutex_init(&ctx->lock, NULL) != 0) {
++      pthread_mutex_unlock(&g_ctx_table_lock);
++      return NULL;
++   }
++   ctx->dev = dev;
++   ctx->in_use = true;
++   pthread_mutex_unlock(&g_ctx_table_lock);
++   return ctx;
++}
++
++static void
++native2d_note_fallback(struct native2d_device_ctx *ctx, int32_t reason)
++{
++   if (!ctx)
++      return;
++   pthread_mutex_lock(&ctx->lock);
++   switch (reason) {
++   case TU_DARWIN_METAL_FALLBACK_DISABLED:
++      ctx->fallback_disabled++;
++      break;
++   case TU_DARWIN_METAL_FALLBACK_GPU_RESET:
++      ctx->fallback_gpu_reset++;
++      break;
++   case TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_ABI:
++      ctx->fallback_abi++;
++      break;
++   case TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_CAP:
++      ctx->fallback_cap++;
++      break;
++   case TU_DARWIN_METAL_FALLBACK_UNSYNCED_WAIT:
++      ctx->fallback_unsynced_wait++;
++      break;
++   case TU_DARWIN_METAL_FALLBACK_NO_BACKEND:
++      ctx->fallback_no_backend++;
++      break;
++   default:
++      break;
++   }
++   pthread_mutex_unlock(&ctx->lock);
++}
++
++/* Build a minimal 2D tinted-texture fragment shader:
++ *   out_color = tex2d(in_coords) * fs_const[0]
++ * Compiled lazily via Turnip's IR3 compiler only when a textured quad sets
++ * TU_DARWIN_METAL_QUAD_FLAG_HAS_COLOR. Untinted quads and solid fills reuse
++ * the pre-compiled GLOBAL_SH_* shaders (zero runtime compile). */
++static nir_shader *
++native2d_build_tinted_blit_fs_nir(void)
++{
++   nir_builder _b =
++      nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, NULL,
++                                     "darwin native2d tinted fs");
++   nir_builder *b = &_b;
++
++   nir_variable *out_color =
++      nir_create_variable_with_location(b->shader, nir_var_shader_out,
++                                        FRAG_RESULT_DATA0, glsl_vec4_type());
++   nir_variable *in_coords =
++      nir_create_variable_with_location(b->shader, nir_var_shader_in,
++                                        VARYING_SLOT_VAR0, glsl_vec_type(2));
++
++   b->shader->info.num_textures = 1;
++   BITSET_SET(b->shader->info.textures_used, 0);
++
++   nir_def *tex =
++      nir_tex(b, nir_load_var(b, in_coords),
++              .texture_index = 0,
++              .sampler_index = 0,
++              .dim = GLSL_SAMPLER_DIM_2D,
++              .dest_type = nir_type_float32);
++   nir_def *tint =
++      nir_load_const_ir3(b, 4, 32, nir_imm_int(b, 0), .base = 0);
++   nir_def *modulated = nir_fmul(b, tex, tint);
++
++   nir_store_var(b, out_color, modulated, 0xf);
++   return b->shader;
++}
++
++static bool
++native2d_ensure_tinted_fs_locked(struct native2d_device_ctx *ctx)
++{
++   if (ctx->tint_fs_variant && ctx->tint_fs_bo)
++      return true;
++   if (ctx->tint_attempted)
++      return false;
++   ctx->tint_attempted = true;
++
++   struct tu_device *dev = ctx->dev;
++   if (!dev || !dev->compiler)
++      return false;
++
++   nir_shader *nir = native2d_build_tinted_blit_fs_nir();
++   if (!nir)
++      return false;
++
++   nir->options = ir3_get_compiler_options(dev->compiler);
++   nir_assign_io_var_locations(nir, nir_var_shader_in);
++   nir_assign_io_var_locations(nir, nir_var_shader_out);
++
++   struct ir3_const_allocations const_allocs = {};
++   ir3_const_alloc(&const_allocs, IR3_CONST_ALLOC_UBO_RANGES, 8, 1);
++
++   const struct ir3_shader_options options = {
++      .api_wavesize = IR3_SINGLE_OR_DOUBLE,
++      .real_wavesize = IR3_SINGLE_OR_DOUBLE,
++      .const_allocs = const_allocs,
++   };
++
++   ir3_finalize_nir(dev->compiler, &options.nir_options, nir);
++   ir3_nir_lower_io(nir);
++
++   struct ir3_shader *sh = ir3_shader_from_nir(dev->compiler, nir, &options);
++   if (!sh)
++      return false;
++
++   struct ir3_shader_key key = {};
++   struct ir3_shader_variant *so =
++      ir3_shader_get_variant(sh, &key, false, false, NULL, NULL);
++   if (!so || !so->bin || !so->info.sizedwords) {
++      ir3_shader_destroy(sh);
++      return false;
++   }
++
++   const uint64_t bo_size = align64((uint64_t)so->info.sizedwords * 4u, 4096u);
++   struct tu_bo *bo = NULL;
++   VkResult res = tu_bo_init_new(dev, NULL, &bo, bo_size,
++                                 (enum tu_bo_alloc_flags)(TU_BO_ALLOC_INTERNAL_RESOURCE |
++                                                          TU_BO_ALLOC_GPU_READ_ONLY),
++                                 "native2d-tint-fs");
++   if (res != VK_SUCCESS) {
++      ir3_shader_destroy(sh);
++      return false;
++   }
++   res = tu_bo_map(dev, bo, NULL);
++   if (res != VK_SUCCESS || !bo->map) {
++      tu_bo_finish(dev, bo);
++      ir3_shader_destroy(sh);
++      return false;
++   }
++
++   memcpy(bo->map, so->bin, (size_t)so->info.sizedwords * 4u);
++   ctx->tint_fs_shader = sh;
++   ctx->tint_fs_variant = so;
++   ctx->tint_fs_bo = bo;
++   ctx->tint_fs_iova = bo->iova;
++   return true;
++}
++
++extern "C" void
++tu_darwin_metal_device_finish(struct tu_device *dev)
++{
++   if (!dev)
++      return;
++
++   pthread_mutex_lock(&g_ctx_table_lock);
++   for (uint32_t i = 0; i < NATIVE2D_MAX_DEVICES; ++i) {
++      if (g_device_ctxs[i].in_use && g_device_ctxs[i].dev == dev) {
++         struct native2d_device_ctx *ctx = &g_device_ctxs[i];
++         pthread_mutex_lock(&ctx->lock);
++         for (uint32_t s = 0; s < NATIVE2D_RING_SLOTS; ++s) {
++            if (ctx->slots[s].cs_bo)
++               tu_bo_finish(dev, ctx->slots[s].cs_bo);
++            if (ctx->slots[s].desc_bo)
++               tu_bo_finish(dev, ctx->slots[s].desc_bo);
++            memset(&ctx->slots[s], 0, sizeof(ctx->slots[s]));
++         }
++         if (ctx->tint_fs_bo)
++            tu_bo_finish(dev, ctx->tint_fs_bo);
++         if (ctx->tint_fs_shader)
++            ir3_shader_destroy(ctx->tint_fs_shader);
++         pthread_mutex_unlock(&ctx->lock);
++         pthread_mutex_destroy(&ctx->lock);
++         memset(ctx, 0, sizeof(*ctx));
++         break;
++      }
++   }
++   pthread_mutex_unlock(&g_ctx_table_lock);
++}
++
++/* ============================================================================
++ * 3. Phase-1 Whole-CB Capability & Bounds Validation (zero side effects)
++ * ============================================================================ */
++
++static bool
++is_supported_bgra8(VkFormat format)
++{
++   return format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB;
++}
++
++static bool
++rect_f32_finite_nonneg(const struct tu_darwin_metal_rect_f32 *r, bool require_positive)
++{
++   if (!isfinite(r->x) || !isfinite(r->y) || !isfinite(r->width) || !isfinite(r->height))
++      return false;
++   if (require_positive)
++      return r->width > 0.0f && r->height > 0.0f;
++   return r->width >= 0.0f && r->height >= 0.0f;
++}
++
++static bool
++rect_u32_valid(const struct tu_darwin_metal_rect_u32 *r)
++{
++   return (uint64_t)r->x + (uint64_t)r->width <= (uint64_t)UINT32_MAX &&
++          (uint64_t)r->y + (uint64_t)r->height <= (uint64_t)UINT32_MAX;
++}
++
++static bool
++validate_image_bgra8_2d(uint64_t raw_handle, struct tu_image **out_image)
++{
++   if (raw_handle == 0u)
++      return false;
++   VK_FROM_HANDLE(tu_image, img, (VkImage)(uintptr_t)raw_handle);
++   if (!img)
++      return false;
++   if (img->vk.image_type != VK_IMAGE_TYPE_2D)
++      return false;
++   if (img->vk.samples != VK_SAMPLE_COUNT_1_BIT)
++      return false;
++   if (!is_supported_bgra8(img->vk.format))
++      return false;
++   if (img->vk.extent.width == 0u || img->vk.extent.height == 0u ||
++       img->vk.extent.width > TU_DARWIN_METAL_MAX_DIM ||
++       img->vk.extent.height > TU_DARWIN_METAL_MAX_DIM)
++      return false;
++   if (img->vk.mip_levels == 0u || img->vk.array_layers == 0u)
++      return false;
++   /* Must be backed by a valid mapped BO (including IOSurface host-imported BO). */
++   if (!img->iova || !img->mem || !img->mem->bo || !img->mem->bo->iova)
++      return false;
++   if (out_image)
++      *out_image = img;
++   return true;
++}
++
++static int32_t
++native2d_validate_batch(struct tu_device *dev,
++                        const struct tu_darwin_metal_quad_batch *batch,
++                        bool *out_needs_tint)
++{
++   if (out_needs_tint)
++      *out_needs_tint = false;
++
++   if (!dev || !dev->physical_device || !dev->physical_device->info)
++      return TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_CAP;
++   /* Target Adreno 740 (a7xx) only for N4.1. */
++   if (dev->physical_device->info->chip != 7)
++      return TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_CAP;
++   /* Builtin clear/blit IR3 shaders must be initialized. */
++   if (!dev->global_bo ||
++       !dev->global_shader_variants[GLOBAL_SH_VS_BLIT] ||
++       !dev->global_shader_variants[GLOBAL_SH_FS_BLIT] ||
++       !dev->global_shader_variants[GLOBAL_SH_VS_CLEAR] ||
++       !dev->global_shader_variants[GLOBAL_SH_FS_CLEAR0 + 1])
++      return TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_CAP;
++
++   if (!batch)
++      return TU_DARWIN_METAL_OK;
++
++   /* ABI version, flags, and reserved checks. */
++   if (batch->version != TU_DARWIN_METAL_QUAD_BATCH_VERSION)
++      return TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_ABI;
++   if ((batch->flags & ~TU_DARWIN_METAL_BATCH_KNOWN_FLAGS) != 0u)
++      return TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_ABI;
++   if (batch->reserved[0] != 0u || batch->reserved[1] != 0u)
++      return TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_ABI;
++
++   /* Capability checks. */
++   if (batch->dst_layer != 0u)
++      return TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_CAP;
++   if (batch->load_op > TU_DARWIN_METAL_LOAD_OP_DONT_CARE)
++      return TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_CAP;
++   if (batch->store_op > TU_DARWIN_METAL_STORE_OP_DONT_CARE)
++      return TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_CAP;
++   if (batch->quad_count > TU_DARWIN_METAL_MAX_QUADS_PER_BATCH)
++      return TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_CAP;
++   if (batch->quad_count == 0u && batch->load_op != TU_DARWIN_METAL_LOAD_OP_CLEAR)
++      return TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_CAP;
++   if (batch->quad_count > 0u && batch->quads == NULL)
++      return TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_ABI;
++
++   if (batch->load_op == TU_DARWIN_METAL_LOAD_OP_CLEAR) {
++      for (uint32_t c = 0; c < 4u; ++c) {
++         if (!isfinite(batch->clear_color[c]))
++            return TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_CAP;
++      }
++   }
++
++   if ((batch->flags & TU_DARWIN_METAL_BATCH_FLAG_HAS_VIEWPORT) != 0u &&
++       !rect_f32_finite_nonneg(&batch->viewport, false))
++      return TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_CAP;
++
++   if ((batch->flags & TU_DARWIN_METAL_BATCH_FLAG_HAS_SCISSOR) != 0u &&
++       !rect_u32_valid(&batch->scissor))
++      return TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_CAP;
++
++   struct tu_image *dst_img = NULL;
++   if (!validate_image_bgra8_2d(batch->dst_image, &dst_img))
++      return TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_CAP;
++
++   const bool dst_is_srgb = (dst_img->vk.format == VK_FORMAT_B8G8R8A8_SRGB);
++   const bool flag_srgb = (batch->flags & TU_DARWIN_METAL_BATCH_FLAG_DST_SRGB) != 0u;
++   if (flag_srgb && !dst_is_srgb)
++      return TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_CAP;
++
++   bool needs_tint = false;
++   for (uint32_t i = 0; i < batch->quad_count; ++i) {
++      const struct tu_darwin_metal_quad *q = &batch->quads[i];
++      if ((q->flags & ~TU_DARWIN_METAL_QUAD_KNOWN_FLAGS) != 0u)
++         return TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_ABI;
++      if (q->blend_mode > TU_DARWIN_METAL_BLEND_SRC_OVER_PREMULT)
++         return TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_CAP;
++      if (q->filter > TU_DARWIN_METAL_FILTER_LINEAR)
++         return TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_CAP;
++      if (q->src_layer != 0u)
++         return TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_CAP;
++      if (!rect_f32_finite_nonneg(&q->dst_rect, true))
++         return TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_CAP;
++      if ((q->flags & TU_DARWIN_METAL_QUAD_FLAG_HAS_SCISSOR) != 0u &&
++          !rect_u32_valid(&q->scissor))
++         return TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_CAP;
++
++      const bool is_solid = (q->flags & TU_DARWIN_METAL_QUAD_FLAG_SOLID_COLOR) != 0u;
++      const bool has_color = (q->flags & TU_DARWIN_METAL_QUAD_FLAG_HAS_COLOR) != 0u;
++
++      if (is_solid || has_color) {
++         for (uint32_t c = 0; c < 4u; ++c) {
++            if (!isfinite(q->color[c]))
++               return TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_CAP;
++         }
++      }
++
++      if (is_solid) {
++         if (q->src_image != 0u)
++            return TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_CAP;
++      } else {
++         /* Reject same-image feedback loops (whole-CB fallback to m2v). */
++         if (q->src_image == 0u || q->src_image == batch->dst_image)
++            return TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_CAP;
++         if (!rect_f32_finite_nonneg(&q->src_rect, false))
++            return TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_CAP;
++         struct tu_image *src_img = NULL;
++         if (!validate_image_bgra8_2d(q->src_image, &src_img))
++            return TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_CAP;
++         if (has_color &&
++             (q->color[0] != 1.0f || q->color[1] != 1.0f ||
++              q->color[2] != 1.0f || q->color[3] != 1.0f)) {
++            needs_tint = true;
++         }
++      }
++   }
++
++   if (out_needs_tint)
++      *out_needs_tint = needs_tint;
++   return TU_DARWIN_METAL_OK;
++}
++
++/* ============================================================================
++ * 4. A7XX PM4 Stream Emission (reuses Turnip tu_cs / tu6_emit_* helpers)
++ * ============================================================================ */
++
++enum native2d_shader_mode {
++   NATIVE2D_SH_NONE = 0,
++   NATIVE2D_SH_CLEAR_OR_SOLID = 1,
++   NATIVE2D_SH_TEX = 2,
++   NATIVE2D_SH_TEX_TINT = 3,
++};
++
++struct native2d_scissor_box {
++   uint32_t min_x;
++   uint32_t min_y;
++   uint32_t max_x;
++   uint32_t max_y;
++   bool empty;
++};
++
++static bool
++native2d_desc_alloc(struct tu_cs *desc_cs, uint32_t dwords, uint32_t align_dwords,
++                    uint32_t **out_map, uint64_t *out_iova)
++{
++   assert(align_dwords > 0u && util_is_power_of_two_nonzero(align_dwords));
++   const uint32_t cur_off = (uint32_t)(desc_cs->cur - desc_cs->start);
++   const uint32_t aligned_off = align(cur_off, align_dwords);
++   if (desc_cs->start + aligned_off + dwords > desc_cs->end)
++      return false;
++   desc_cs->cur = desc_cs->start + aligned_off;
++   *out_map = desc_cs->cur;
++   *out_iova = desc_cs->external_iova + (uint64_t)aligned_off * sizeof(uint32_t);
++   desc_cs->cur += dwords;
++   return true;
++}
++
++static void
++native2d_emit_thread_control(struct tu_cs *cs, uint32_t thread_val, bool disable_cb)
++{
++   tu_cs_emit_pkt7(cs, CP_THREAD_CONTROL, 1);
++   tu_cs_emit(cs, CP_THREAD_CONTROL_0_THREAD((enum cp_thread)thread_val) |
++                  COND(disable_cb, CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE));
++}
++
++static void
++native2d_emit_event(struct tu_cs *cs, uint64_t seqno_dummy_iova,
++                    enum fd_gpu_event event)
++{
++   struct fd_gpu_event_info info = fd_gpu_events<A7XX>[event];
++   tu_cs_emit_pkt7(cs, CP_EVENT_WRITE7, info.needs_seqno ? 4 : 1);
++   tu_cs_emit(cs, CP_EVENT_WRITE7_0(.event = info.raw_event,
++                                    .write_src = EV_WRITE_USER_32B,
++                                    .write_dst = EV_DST_RAM,
++                                    .write_enabled = info.needs_seqno).value);
++   if (info.needs_seqno) {
++      tu_cs_emit_qw(cs, seqno_dummy_iova);
++      tu_cs_emit(cs, 0);
++   }
++}
++
++static struct native2d_scissor_box
++native2d_make_box(uint32_t x, uint32_t y, uint32_t w, uint32_t h,
++                  uint32_t dst_w, uint32_t dst_h)
++{
++   struct native2d_scissor_box b = {};
++   const uint64_t x0 = x;
++   const uint64_t y0 = y;
++   const uint64_t x1 = MIN2(x0 + (uint64_t)w, (uint64_t)dst_w);
++   const uint64_t y1 = MIN2(y0 + (uint64_t)h, (uint64_t)dst_h);
++   if (x0 >= x1 || y0 >= y1) {
++      b.empty = true;
++      b.min_x = 1u;
++      b.min_y = 1u;
++      b.max_x = 0u;
++      b.max_y = 0u;
++      return b;
++   }
++   const uint32_t scissor_max = BITFIELD_MASK(15);
++   b.empty = false;
++   b.min_x = (uint32_t)MIN2(x0, (uint64_t)scissor_max);
++   b.min_y = (uint32_t)MIN2(y0, (uint64_t)scissor_max);
++   b.max_x = (uint32_t)MIN2(x1 - 1u, (uint64_t)scissor_max);
++   b.max_y = (uint32_t)MIN2(y1 - 1u, (uint64_t)scissor_max);
++   return b;
++}
++
++static struct native2d_scissor_box
++native2d_intersect_box(struct native2d_scissor_box a, struct native2d_scissor_box b)
++{
++   struct native2d_scissor_box r = {};
++   if (a.empty || b.empty) {
++      r.empty = true;
++      r.min_x = 1u;
++      r.min_y = 1u;
++      r.max_x = 0u;
++      r.max_y = 0u;
++      return r;
++   }
++   r.min_x = MAX2(a.min_x, b.min_x);
++   r.min_y = MAX2(a.min_y, b.min_y);
++   r.max_x = MIN2(a.max_x, b.max_x);
++   r.max_y = MIN2(a.max_y, b.max_y);
++   if (r.min_x > r.max_x || r.min_y > r.max_y) {
++      r.empty = true;
++      r.min_x = 1u;
++      r.min_y = 1u;
++      r.max_x = 0u;
++      r.max_y = 0u;
++   }
++   return r;
++}
++
++static bool
++native2d_box_equal(struct native2d_scissor_box a, struct native2d_scissor_box b)
++{
++   return a.empty == b.empty &&
++          a.min_x == b.min_x && a.min_y == b.min_y &&
++          a.max_x == b.max_x && a.max_y == b.max_y;
++}
++
++static void
++native2d_emit_screen_scissor(struct tu_cs *cs, struct native2d_scissor_box box)
++{
++   tu_cs_emit_regs(cs,
++                   GRAS_SC_SCREEN_SCISSOR_TL(A7XX, 0, .x = box.min_x, .y = box.min_y),
++                   GRAS_SC_SCREEN_SCISSOR_BR(A7XX, 0, .x = box.max_x, .y = box.max_y));
++}
++
++static void
++native2d_emit_blend_mode(struct tu_cs *cs, uint32_t blend_mode)
++{
++   const bool blend_en = (blend_mode == TU_DARWIN_METAL_BLEND_SRC_OVER_PREMULT);
++   tu_cs_emit_regs(cs, SP_BLEND_CNTL(A7XX,
++                                     .enable_blend = blend_en ? 0x1u : 0x0u,
++                                     .independent_blend_en = true));
++   tu_cs_emit_regs(cs, A6XX_RB_BLEND_CNTL(.blend_reads_dest = blend_en ? 0x1u : 0x0u,
++                                          .independent_blend = true,
++                                          .sample_mask = 0xffff));
++   if (blend_en) {
++      /* Src-over premultiplied alpha: out = src * 1 + dst * (1 - src_a). */
++      tu_cs_emit_regs(cs,
++                      A6XX_RB_MRT_CONTROL(0,
++                                          .color_blend_en = true,
++                                          .alpha_blend_en = true,
++                                          .component_enable = 0xf),
++                      A6XX_RB_MRT_BLEND_CONTROL(0,
++                                                .rgb_src_factor = FACTOR_ONE,
++                                                .rgb_blend_opcode = BLEND_DST_PLUS_SRC,
++                                                .rgb_dest_factor = FACTOR_ONE_MINUS_SRC_ALPHA,
++                                                .alpha_src_factor = FACTOR_ONE,
++                                                .alpha_blend_opcode = BLEND_DST_PLUS_SRC,
++                                                .alpha_dest_factor = FACTOR_ONE_MINUS_SRC_ALPHA));
++   } else {
++      tu_cs_emit_regs(cs,
++                      A6XX_RB_MRT_CONTROL(0, .component_enable = 0xf),
++                      A6XX_RB_MRT_BLEND_CONTROL(0));
++   }
++}
++
++static void
++native2d_emit_shaders(struct tu_cs *cs,
++                      const struct tu_darwin_metal_emit_ctx *ctx,
++                      enum native2d_shader_mode mode)
++{
++   const struct ir3_shader_variant *vs = NULL;
++   const struct ir3_shader_variant *fs = NULL;
++   uint64_t vs_iova = 0u;
++   uint64_t fs_iova = 0u;
++
++   switch (mode) {
++   case NATIVE2D_SH_CLEAR_OR_SOLID:
++      vs = ctx->vs_clear;
++      vs_iova = ctx->vs_clear_iova;
++      fs = ctx->fs_clear1;
++      fs_iova = ctx->fs_clear1_iova;
++      break;
++   case NATIVE2D_SH_TEX:
++      vs = ctx->vs_blit;
++      vs_iova = ctx->vs_blit_iova;
++      fs = ctx->fs_blit;
++      fs_iova = ctx->fs_blit_iova;
++      break;
++   case NATIVE2D_SH_TEX_TINT:
++      vs = ctx->vs_blit;
++      vs_iova = ctx->vs_blit_iova;
++      fs = ctx->fs_tint;
++      fs_iova = ctx->fs_tint_iova;
++      break;
++   default:
++      UNREACHABLE("invalid native2d shader mode");
++   }
++
++   tu_cs_emit_regs(cs, SP_UPDATE_CNTL(A7XX,
++         .vs_state = true,
++         .hs_state = true,
++         .ds_state = true,
++         .gs_state = true,
++         .fs_state = true,
++         .gfx_uav = true,
++         .gfx_shared_const = true,
++         .cs_bindless = 0xff,
++         .gfx_bindless = 0xff));
++
++   with_crb (cs, 2 * 5 + 2 * 12) {
++      tu6_emit_xs_config<A7XX>(crb, { .vs = vs, .fs = fs });
++      struct tu_pvtmem_config pvtmem = {};
++      tu6_emit_xs<A7XX>(crb, ctx->device, MESA_SHADER_VERTEX, vs, &pvtmem, vs_iova);
++      tu6_emit_xs<A7XX>(crb, ctx->device, MESA_SHADER_FRAGMENT, fs, &pvtmem, fs_iova);
++   }
++
++   tu6_emit_xs_constants(cs, MESA_SHADER_VERTEX, vs, vs_iova);
++   tu6_emit_xs_constants(cs, MESA_SHADER_FRAGMENT, fs, fs_iova);
++
++   tu_cs_emit_regs(cs, PC_CNTL(A7XX));
++   tu_cs_emit_regs(cs, VPC_PC_CNTL(A7XX));
++
++   tu6_emit_vpc<A7XX>(cs, vs, NULL, NULL, NULL, fs);
++   tu_cs_emit_regs(cs, SP_RENDER_CNTL(A7XX, .fs_disable = false));
++
++   /* RECTLIST varying interpolation (2 vertices per quad). */
++   tu_cs_emit_regs(cs, VPC_VARYING_INTERP_MODE_MODE(A7XX, 0, 0));
++   tu_cs_emit_regs(cs, VPC_VARYING_REPLACE_MODE_MODE(A7XX, 0, (2u << 2) | (1u << 0)));
++
++   tu6_emit_vs<A7XX>(cs, vs, 0);
++   tu6_emit_hs<A7XX>(cs, NULL);
++   tu6_emit_ds<A7XX>(cs, NULL);
++   tu6_emit_gs<A7XX>(cs, NULL);
++   tu6_emit_fs<A7XX>(cs, fs);
++
++   unsigned regid = ir3_find_output_regid(fs, FRAG_RESULT_DATA0);
++   tu_cs_emit_pkt4(cs, REG_A6XX_SP_PS_OUTPUT_REG(0), 1);
++   tu_cs_emit(cs, A6XX_SP_PS_OUTPUT_REG_REGID(regid));
++}
++
++static bool
++native2d_emit_consts(struct tu_cs *cs,
++                     struct tu_cs *desc_cs,
++                     uint32_t opcode,
++                     enum a6xx_state_block block,
++                     uint32_t dst_off,
++                     const void *data,
++                     uint32_t num_vec4)
++{
++   uint32_t *map = NULL;
++   uint64_t iova = 0u;
++   if (!native2d_desc_alloc(desc_cs, num_vec4 * 4u, 4u, &map, &iova))
++      return false;
++   memcpy(map, data, (size_t)num_vec4 * 16u);
++
++   tu_cs_emit_pkt7(cs, opcode, 3);
++   tu_cs_emit(cs, CP_LOAD_STATE6_0_DST_OFF(dst_off) |
++                  CP_LOAD_STATE6_0_STATE_TYPE(ST6_CONSTANTS) |
++                  CP_LOAD_STATE6_0_STATE_SRC(SS6_INDIRECT) |
++                  CP_LOAD_STATE6_0_STATE_BLOCK(block) |
++                  CP_LOAD_STATE6_0_NUM_UNIT(num_vec4));
++   tu_cs_emit_qw(cs, iova);
++   return true;
++}
++
++static bool
++native2d_emit_texture_and_sampler(struct tu_cs *cs,
++                                  struct tu_cs *desc_cs,
++                                  const struct tu_darwin_metal_resolved_src *src,
++                                  uint32_t filter)
++{
++   uint32_t *map = NULL;
++   uint64_t iova = 0u;
++   /* 16 dwords texmemobj + 4 dwords sampler, 64-byte aligned. */
++   if (!native2d_desc_alloc(desc_cs, FDL6_TEX_CONST_DWORDS + 4u,
++                            FDL6_TEX_CONST_DWORDS, &map, &iova))
++      return false;
++
++   memcpy(map, src->tex_const, FDL6_TEX_CONST_DWORDS * sizeof(uint32_t));
++
++   const enum a6xx_tex_filter hw_filter =
++      (filter == TU_DARWIN_METAL_FILTER_LINEAR) ? A6XX_TEX_LINEAR : A6XX_TEX_NEAREST;
++
++   map[FDL6_TEX_CONST_DWORDS + 0] =
++      A6XX_TEX_SAMP_0_XY_MAG(hw_filter) |
++      A6XX_TEX_SAMP_0_XY_MIN(hw_filter) |
++      A6XX_TEX_SAMP_0_WRAP_S(A6XX_TEX_CLAMP_TO_EDGE) |
++      A6XX_TEX_SAMP_0_WRAP_T(A6XX_TEX_CLAMP_TO_EDGE) |
++      A6XX_TEX_SAMP_0_WRAP_R(A6XX_TEX_CLAMP_TO_EDGE) |
++      0x60000u;
++   map[FDL6_TEX_CONST_DWORDS + 1] =
++      A6XX_TEX_SAMP_1_UNNORM_COORDS |
++      A6XX_TEX_SAMP_1_MIPFILTER_LINEAR_FAR;
++   map[FDL6_TEX_CONST_DWORDS + 2] = 0u;
++   map[FDL6_TEX_CONST_DWORDS + 3] = 0u;
++
++   const uint64_t samp_iova = iova + FDL6_TEX_CONST_DWORDS * sizeof(uint32_t);
++
++   tu_cs_emit_pkt7(cs, CP_LOAD_STATE6_FRAG, 3);
++   tu_cs_emit(cs, CP_LOAD_STATE6_0_DST_OFF(0) |
++                  CP_LOAD_STATE6_0_STATE_TYPE(ST6_SHADER) |
++                  CP_LOAD_STATE6_0_STATE_SRC(SS6_INDIRECT) |
++                  CP_LOAD_STATE6_0_STATE_BLOCK(SB6_FS_TEX) |
++                  CP_LOAD_STATE6_0_NUM_UNIT(1));
++   tu_cs_emit_qw(cs, samp_iova);
++   tu_cs_emit_regs(cs, A6XX_SP_PS_SAMPLER_BASE(.qword = samp_iova));
++
++   tu_cs_emit_pkt7(cs, CP_LOAD_STATE6_FRAG, 3);
++   tu_cs_emit(cs, CP_LOAD_STATE6_0_DST_OFF(0) |
++                  CP_LOAD_STATE6_0_STATE_TYPE(ST6_CONSTANTS) |
++                  CP_LOAD_STATE6_0_STATE_SRC(SS6_INDIRECT) |
++                  CP_LOAD_STATE6_0_STATE_BLOCK(SB6_FS_TEX) |
++                  CP_LOAD_STATE6_0_NUM_UNIT(1));
++   tu_cs_emit_qw(cs, iova);
++   tu_cs_emit_regs(cs, A6XX_SP_PS_TEXMEMOBJ_BASE(.qword = iova));
++   tu_cs_emit_regs(cs, A6XX_SP_PS_TSIZE(1));
++   return true;
++}
++
++static void
++native2d_emit_draw_rect(struct tu_cs *cs)
++{
++   tu_cs_emit_pkt7(cs, CP_DRAW_INDX_OFFSET, 3);
++   tu_cs_emit(cs, CP_DRAW_INDX_OFFSET_0_PRIM_TYPE(DI_PT_RECTLIST) |
++                  CP_DRAW_INDX_OFFSET_0_SOURCE_SELECT(DI_SRC_SEL_AUTO_INDEX) |
++                  CP_DRAW_INDX_OFFSET_0_VIS_CULL(IGNORE_VISIBILITY));
++   tu_cs_emit(cs, 1u); /* instance count */
++   tu_cs_emit(cs, 2u); /* vertex count (RECTLIST) */
++}
++
++extern "C" int32_t
++tu_darwin_metal_emit_batch_pm4(struct tu_cs *cs,
++                               struct tu_cs *desc_cs,
++                               const struct tu_darwin_metal_emit_ctx *ctx,
++                               const struct tu_darwin_metal_quad_batch *batch,
++                               const struct tu_darwin_metal_resolved_dst *dst,
++                               const struct tu_darwin_metal_resolved_src *srcs)
++{
++   if (!cs || !desc_cs || !ctx || !batch || !dst)
++      return TU_DARWIN_METAL_ERROR_OOM;
++
++   /* Conservative space check for preamble + target setup. */
++   if (tu_cs_get_space(cs) < 512u)
++      return TU_DARWIN_METAL_ERROR_OOM;
++
++   /* ---- 1. Self-contained A7XX HW init preamble ---- */
++   native2d_emit_thread_control(cs, CP_SET_THREAD_BOTH, false);
++
++   native2d_emit_event(cs, ctx->seqno_dummy_iova, FD_CCU_INVALIDATE_COLOR);
++   native2d_emit_event(cs, ctx->seqno_dummy_iova, FD_CCU_INVALIDATE_DEPTH);
++   native2d_emit_event(cs, ctx->seqno_dummy_iova, FD_LRZ_INVALIDATE);
++   native2d_emit_event(cs, ctx->seqno_dummy_iova, FD_CACHE_INVALIDATE);
++   tu_cs_emit_wfi(cs);
++
++   tu_cs_emit_regs(cs, SP_UPDATE_CNTL(A7XX,
++         .vs_state = true,
++         .hs_state = true,
++         .ds_state = true,
++         .gs_state = true,
++         .fs_state = true,
++         .cs_state = true,
++         .cs_uav = true,
++         .gfx_uav = true,
++         .cs_shared_const = true,
++         .gfx_shared_const = true,
++         .cs_bindless = 0xff,
++         .gfx_bindless = 0xff));
++   tu_cs_emit_wfi(cs);
++
++   /* Static A7XX CCU + SYSMEM CCU cache carveout. */
++   tu_cs_emit_regs(cs, RB_CCU_CNTL(A7XX,
++         .gmem_fast_clear_disable = !ctx->has_gmem_fast_clear,
++         .concurrent_resolve_mode = CONCURRENT_RESOLVE_MODE_2,
++         .concurrent_unresolve_mode = CONCURRENT_UNRESOLVE_MODE_FULL));
++
++   const uint32_t color_off_lo = ctx->ccu_color_offset & 0x1fffffu;
++   const uint32_t color_off_hi = ctx->ccu_color_offset >> 21;
++   const uint32_t depth_off_lo = ctx->ccu_depth_offset & 0x1fffffu;
++   const uint32_t depth_off_hi = ctx->ccu_depth_offset >> 21;
++   tu_cs_emit_regs(cs, RB_CCU_CACHE_CNTL(A7XX,
++         .depth_offset_hi = depth_off_hi,
++         .color_offset_hi = color_off_hi,
++         .depth_cache_size = CCU_CACHE_SIZE_FULL,
++         .depth_offset = depth_off_lo,
++         .color_cache_size = CCU_CACHE_SIZE_FULL,
++         .color_offset = color_off_lo));
++
++   tu_init_hw_rp<A7XX>(cs);
++
++   /* Disable all stale draw state groups from any prior Turnip submission. */
++   tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3);
++   tu_cs_emit(cs, CP_SET_DRAW_STATE__0_COUNT(0) |
++                  CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS |
++                  CP_SET_DRAW_STATE__0_GROUP_ID(0));
++   tu_cs_emit(cs, CP_SET_DRAW_STATE__1_ADDR_LO(0));
++   tu_cs_emit(cs, CP_SET_DRAW_STATE__2_ADDR_HI(0));
++
++   /* Select BR-only with concurrent binning disabled for SYSMEM direct render. */
++   native2d_emit_thread_control(cs, CP_SET_THREAD_BR, true);
++
++   tu_cs_emit_pkt7(cs, CP_SET_MARKER, 1);
++   tu_cs_emit(cs, A6XX_CP_SET_MARKER_0_MODE(RM6_DIRECT_RENDER));
++
++   /* ---- 2. SYSMEM Render Target & Fixed 2D Raster State ---- */
++   tu6_emit_window_scissor<A7XX>(cs, 0u, 0u, dst->width - 1u, dst->height - 1u);
++   if (ctx->has_hw_bin_scaling) {
++      tu_cs_emit_regs(cs, GRAS_BIN_FOVEAT(A7XX, 0));
++      tu_cs_emit_regs(cs, RB_BIN_FOVEAT(A7XX, 0));
++   }
++
++   tu_cs_emit_regs(cs, GRAS_SC_BIN_CNTL(A7XX));
++   tu_cs_emit_regs(cs, RB_CNTL(A7XX, .buffers_location = BUFFERS_IN_SYSMEM));
++   tu_cs_emit_regs(cs, RB_BUFFER_CNTL(A7XX,
++         .z_sysmem = true,
++         .s_sysmem = true,
++         .rt0_sysmem = true,
++         .rt1_sysmem = true,
++         .rt2_sysmem = true,
++         .rt3_sysmem = true,
++         .rt4_sysmem = true,
++         .rt5_sysmem = true,
++         .rt6_sysmem = true,
++         .rt7_sysmem = true));
++
++   const enum a6xx_format dst_hw_fmt = (enum a6xx_format)
++      pkt_field_get(A6XX_RB_MRT_BUF_INFO_COLOR_FORMAT, dst->rb_mrt_buf_info);
++
++   tu_cs_emit_regs(cs,
++         RB_MRT_BUF_INFO(A7XX, 0, .dword = dst->rb_mrt_buf_info),
++         A6XX_RB_MRT_PITCH(0, dst->pitch),
++         A6XX_RB_MRT_ARRAY_PITCH(0, dst->layer_size),
++         A6XX_RB_MRT_BASE(0, .qword = dst->base_iova),
++         A6XX_RB_MRT_BASE_GMEM(0, 0));
++
++   tu_cs_emit_pkt4(cs, REG_A6XX_RB_COLOR_FLAG_BUFFER(0), 3);
++   if (dst->ubwc_enabled) {
++      tu_cs_emit_qw(cs, dst->ubwc_iova);
++      tu_cs_emit(cs, dst->flag_buffer_pitch);
++   } else {
++      tu_cs_emit_qw(cs, 0);
++      tu_cs_emit(cs, 0);
++   }
++
++   tu_cs_emit_regs(cs, GRAS_LRZ_MRT_BUFFER_INFO_0(A7XX, .color_format = dst_hw_fmt));
++   tu_cs_emit_regs(cs, RB_RENDER_CNTL(A7XX,
++         .raster_mode = TYPE_TILED,
++         .raster_direction = LR_TB,
++         .flag_mrts = dst->ubwc_enabled ? 1u : 0u));
++   tu_cs_emit_regs(cs, GRAS_SU_RENDER_CNTL(A7XX));
++
++   tu_cs_emit_regs(cs, A6XX_SP_PS_MRT_CNTL(.mrt = 1));
++   tu_cs_emit_regs(cs, A6XX_RB_PS_MRT_CNTL(.mrt = 1));
++   tu_cs_emit_regs(cs, A6XX_SP_PS_MRT_REG(0, .color_format = dst_hw_fmt));
++   tu_cs_emit_regs(cs, A6XX_RB_SRGB_CNTL(dst->is_srgb ? 1u : 0u));
++   tu_cs_emit_regs(cs, A6XX_SP_SRGB_CNTL(dst->is_srgb ? 1u : 0u));
++
++   /* Depth, stencil, LRZ, VRS, sample counters, dither all disabled. */
++   tu_cs_emit_regs(cs, A6XX_RB_DEPTH_PLANE_CNTL());
++   tu_cs_emit_regs(cs, A6XX_RB_DEPTH_CNTL());
++   tu_cs_emit_regs(cs, GRAS_SU_DEPTH_CNTL(A7XX));
++   tu_cs_emit_regs(cs, GRAS_SU_DEPTH_PLANE_CNTL(A7XX));
++   tu_cs_emit_regs(cs, A6XX_RB_STENCIL_CNTL());
++   tu_cs_emit_regs(cs, GRAS_SU_STENCIL_CNTL(A7XX));
++   tu_cs_emit_regs(cs, A6XX_RB_STENCIL_MASK());
++   tu_cs_emit_regs(cs, A6XX_RB_STENCIL_WRITE_MASK());
++   tu_cs_emit_regs(cs, A6XX_RB_STENCIL_REF_CNTL());
++   tu_cs_emit_regs(cs, GRAS_LRZ_CNTL(A7XX, 0));
++   tu_cs_emit_regs(cs, A6XX_RB_LRZ_CNTL(0));
++   tu_cs_emit_regs(cs, GRAS_LRZ_CNTL2(A7XX, 0));
++   tu_cs_emit_regs(cs, GRAS_LRZ_DEPTH_BUFFER_INFO(A7XX));
++   tu_cs_emit_regs(cs, A6XX_RB_VRS_CONFIG());
++   tu_cs_emit_regs(cs, SP_VRS_CONFIG(A7XX));
++   tu_cs_emit_regs(cs, GRAS_VRS_CONFIG(A7XX));
++   tu_cs_emit_regs(cs, A6XX_RB_SAMPLE_COUNTER_CNTL(.disable = true));
++   tu_cs_emit_regs(cs, A6XX_RB_DITHER_CNTL());
++   tu_cs_emit_regs(cs, SP_DITHER_CNTL(A7XX));
++
++   tu_cs_emit_regs(cs, GRAS_CL_CNTL(A7XX,
++         .clip_disable = 1,
++         .vp_clip_code_ignore = 1,
++         .vp_xform_disable = 1,
++         .persp_division_disable = 1));
++   tu_cs_emit_regs(cs, GRAS_SU_CNTL(A7XX));
++   tu_cs_emit_regs(cs, VPC_RAST_CNTL(A7XX, POLYMODE6_TRIANGLES));
++   tu_cs_emit_regs(cs, PC_DGEN_RAST_CNTL(A7XX, POLYMODE6_TRIANGLES));
++   tu_cs_emit_regs(cs, VPC_PS_RAST_CNTL(A7XX, POLYMODE6_TRIANGLES));
++   tu_cs_emit_regs(cs, VPC_RAST_STREAM_CNTL(A7XX));
++   tu_cs_emit_regs(cs, VPC_RAST_STREAM_CNTL_V2(A7XX));
++   tu_cs_emit_regs(cs, PC_DGEN_SU_CONSERVATIVE_RAS_CNTL(A7XX));
++   tu_cs_emit_regs(cs, GRAS_SU_CONSERVATIVE_RAS_CNTL(A7XX));
++   tu_cs_emit_regs(cs, GRAS_SC_CNTL(A7XX, .single_prim_mode = NO_FLUSH,
++                                          .ccusinglecachelinesize = 2));
++   tu_cs_emit_regs(cs, A6XX_VFD_INDEX_OFFSET(), A6XX_VFD_INSTANCE_START_OFFSET());
++   tu6_emit_msaa<A7XX>(cs, VK_SAMPLE_COUNT_1_BIT, false);
++
++   /* Batch viewport scissor & base screen scissor. */
++   const struct native2d_scissor_box dst_box =
++      native2d_make_box(0u, 0u, dst->width, dst->height, dst->width, dst->height);
++
++   float vp_origin_x = 0.0f;
++   float vp_origin_y = 0.0f;
++   struct native2d_scissor_box vp_box = dst_box;
++   if ((batch->flags & TU_DARWIN_METAL_BATCH_FLAG_HAS_VIEWPORT) != 0u) {
++      vp_origin_x = batch->viewport.x;
++      vp_origin_y = batch->viewport.y;
++      const float vx0 = fmaxf(0.0f, floorf(batch->viewport.x));
++      const float vy0 = fmaxf(0.0f, floorf(batch->viewport.y));
++      const float vx1 = fmaxf(0.0f, ceilf(batch->viewport.x + batch->viewport.width));
++      const float vy1 = fmaxf(0.0f, ceilf(batch->viewport.y + batch->viewport.height));
++      if (vx1 <= vx0 || vy1 <= vy0) {
++         vp_box = native2d_make_box(1u, 1u, 0u, 0u, dst->width, dst->height);
++      } else {
++         vp_box = native2d_make_box((uint32_t)vx0, (uint32_t)vy0,
++                                    (uint32_t)(vx1 - vx0), (uint32_t)(vy1 - vy0),
++                                    dst->width, dst->height);
++      }
++   }
++
++   struct native2d_scissor_box batch_scissor = dst_box;
++   if ((batch->flags & TU_DARWIN_METAL_BATCH_FLAG_HAS_SCISSOR) != 0u) {
++      batch_scissor = native2d_make_box(batch->scissor.x, batch->scissor.y,
++                                        batch->scissor.width, batch->scissor.height,
++                                        dst->width, dst->height);
++   }
++
++   /* ---- 3. Optional Clear (load_op == CLEAR) ---- */
++   enum native2d_shader_mode cur_shader = NATIVE2D_SH_NONE;
++   uint32_t cur_blend = UINT32_MAX;
++   struct native2d_scissor_box cur_scissor = { 0, 0, 0, 0, true };
++   bool scissor_emitted = false;
++   uint64_t cur_tex_key = 0u;
++   uint32_t cur_filter = UINT32_MAX;
++
++   if (batch->load_op == TU_DARWIN_METAL_LOAD_OP_CLEAR) {
++      /* Clear spans the full destination attachment regardless of viewport. */
++      tu_cs_emit_regs(cs,
++                      GRAS_SC_VIEWPORT_SCISSOR_TL(A7XX, 0, .x = dst_box.min_x, .y = dst_box.min_y),
++                      GRAS_SC_VIEWPORT_SCISSOR_BR(A7XX, 0, .x = dst_box.max_x, .y = dst_box.max_y));
++      native2d_emit_screen_scissor(cs, dst_box);
++      cur_scissor = dst_box;
++      scissor_emitted = true;
++
++      native2d_emit_shaders(cs, ctx, NATIVE2D_SH_CLEAR_OR_SOLID);
++      cur_shader = NATIVE2D_SH_CLEAR_OR_SOLID;
++
++      native2d_emit_blend_mode(cs, TU_DARWIN_METAL_BLEND_OPAQUE);
++      cur_blend = TU_DARWIN_METAL_BLEND_OPAQUE;
++
++      const float clear_vs_consts[8] = {
++         0.0f, 0.0f, 0.0f, 0.0f,
++         (float)dst->width, (float)dst->height, 0.0f, 0.0f,
++      };
++      if (!native2d_emit_consts(cs, desc_cs, CP_LOAD_STATE6_GEOM, SB6_VS_SHADER,
++                                0u, clear_vs_consts, 2u))
++         return TU_DARWIN_METAL_ERROR_OOM;
++      if (!native2d_emit_consts(cs, desc_cs, CP_LOAD_STATE6_FRAG, SB6_FS_SHADER,
++                                0u, batch->clear_color, 1u))
++         return TU_DARWIN_METAL_ERROR_OOM;
++
++      native2d_emit_draw_rect(cs);
++   }
++
++   /* Program batch viewport scissor before quad draws. */
++   tu_cs_emit_regs(cs,
++                   GRAS_SC_VIEWPORT_SCISSOR_TL(A7XX, 0, .x = vp_box.min_x, .y = vp_box.min_y),
++                   GRAS_SC_VIEWPORT_SCISSOR_BR(A7XX, 0, .x = vp_box.max_x, .y = vp_box.max_y));
++
++   /* ---- 4. Quad Draw Loop ---- */
++   for (uint32_t i = 0; i < batch->quad_count; ++i) {
++      if (tu_cs_get_space(cs) < 256u)
++         return TU_DARWIN_METAL_ERROR_OOM;
++
++      const struct tu_darwin_metal_quad *q = &batch->quads[i];
++      const bool is_solid = (q->flags & TU_DARWIN_METAL_QUAD_FLAG_SOLID_COLOR) != 0u;
++      const bool has_color = (q->flags & TU_DARWIN_METAL_QUAD_FLAG_HAS_COLOR) != 0u;
++      const bool use_tint = !is_solid && has_color &&
++                            (q->color[0] != 1.0f || q->color[1] != 1.0f ||
++                             q->color[2] != 1.0f || q->color[3] != 1.0f);
++
++      struct native2d_scissor_box q_scissor = batch_scissor;
++      if ((q->flags & TU_DARWIN_METAL_QUAD_FLAG_HAS_SCISSOR) != 0u) {
++         struct native2d_scissor_box q_box =
++            native2d_make_box(q->scissor.x, q->scissor.y,
++                              q->scissor.width, q->scissor.height,
++                              dst->width, dst->height);
++         q_scissor = native2d_intersect_box(batch_scissor, q_box);
++      }
++
++      if (!scissor_emitted || !native2d_box_equal(cur_scissor, q_scissor)) {
++         native2d_emit_screen_scissor(cs, q_scissor);
++         cur_scissor = q_scissor;
++         scissor_emitted = true;
++      }
++
++      const enum native2d_shader_mode want_sh =
++         is_solid ? NATIVE2D_SH_CLEAR_OR_SOLID :
++         (use_tint ? NATIVE2D_SH_TEX_TINT : NATIVE2D_SH_TEX);
++      if (cur_shader != want_sh) {
++         native2d_emit_shaders(cs, ctx, want_sh);
++         cur_shader = want_sh;
++         /* Force texture rebind on shader switch. */
++         cur_tex_key = 0u;
++         cur_filter = UINT32_MAX;
++      }
++
++      if (cur_blend != q->blend_mode) {
++         native2d_emit_blend_mode(cs, q->blend_mode);
++         cur_blend = q->blend_mode;
++      }
++
++      const float dx0 = vp_origin_x + q->dst_rect.x;
++      const float dy0 = vp_origin_y + q->dst_rect.y;
++      const float dx1 = dx0 + q->dst_rect.width;
++      const float dy1 = dy0 + q->dst_rect.height;
++
++      if (is_solid) {
++         const float vs_consts[8] = {
++            dx0, dy0, 0.0f, 0.0f,
++            dx1, dy1, 0.0f, 0.0f,
++         };
++         if (!native2d_emit_consts(cs, desc_cs, CP_LOAD_STATE6_GEOM, SB6_VS_SHADER,
++                                   0u, vs_consts, 2u))
++            return TU_DARWIN_METAL_ERROR_OOM;
++         if (!native2d_emit_consts(cs, desc_cs, CP_LOAD_STATE6_FRAG, SB6_FS_SHADER,
++                                   0u, q->color, 1u))
++            return TU_DARWIN_METAL_ERROR_OOM;
++      } else {
++         assert(srcs != NULL);
++         const struct tu_darwin_metal_resolved_src *rsrc = &srcs[i];
++         if (cur_tex_key != rsrc->image_key || cur_filter != q->filter) {
++            if (!native2d_emit_texture_and_sampler(cs, desc_cs, rsrc, q->filter))
++               return TU_DARWIN_METAL_ERROR_OOM;
++            cur_tex_key = rsrc->image_key;
++            cur_filter = q->filter;
++         }
++
++         const float sx0 = q->src_rect.x;
++         const float sy0 = q->src_rect.y;
++         const float sx1 = sx0 + q->src_rect.width;
++         const float sy1 = sy0 + q->src_rect.height;
++         const float vs_consts[8] = {
++            dx0, dy0, sx0, sy0,
++            dx1, dy1, sx1, sy1,
++         };
++         if (!native2d_emit_consts(cs, desc_cs, CP_LOAD_STATE6_GEOM, SB6_VS_SHADER,
++                                   0u, vs_consts, 2u))
++            return TU_DARWIN_METAL_ERROR_OOM;
++
++         if (use_tint) {
++            if (!native2d_emit_consts(cs, desc_cs, CP_LOAD_STATE6_FRAG, SB6_FS_SHADER,
++                                      0u, q->color, 1u))
++               return TU_DARWIN_METAL_ERROR_OOM;
++         }
++      }
++
++      native2d_emit_draw_rect(cs);
++   }
++
++   /* ---- 5. Store & Explicit GPU Cache Maintenance / DPU Handoff Epilogue ---- */
++   if (tu_cs_get_space(cs) < 64u)
++      return TU_DARWIN_METAL_ERROR_OOM;
++
++   const bool need_store_flush =
++      (batch->store_op == TU_DARWIN_METAL_STORE_OP_STORE) ||
++      ((batch->flags & TU_DARWIN_METAL_BATCH_FLAG_DPU_HANDOFF) != 0u);
++   if (need_store_flush) {
++      /* Flush RB color CCU -> UCHE -> DRAM so subsequent DPU/IOSurface/CPU
++       * readers and Method 19 cache maintenance observe completed pixels. */
++      native2d_emit_event(cs, ctx->seqno_dummy_iova, FD_CCU_CLEAN_COLOR);
++      native2d_emit_event(cs, ctx->seqno_dummy_iova, FD_CACHE_CLEAN);
++      tu_cs_emit_wfi(cs);
++   }
++
++   /* Restore both threads at submission boundary per NativeAdrenoRing framing. */
++   native2d_emit_thread_control(cs, CP_SET_THREAD_BOTH, false);
++   return TU_DARWIN_METAL_OK;
++}
++
++/* ============================================================================
++ * 5. Fence-Retired Ring Slot Acquisition + Method 19 Manifest Construction
++ * ============================================================================ */
++
++static int32_t
++native2d_acquire_ring_slot(struct native2d_device_ctx *ctx,
++                           struct tu_darwin_arbiter *arb,
++                           const struct tu_darwin_arbiter_backend_ops *backend,
++                           uint32_t *out_slot_idx)
++{
++   struct tu_device *dev = ctx->dev;
++
++   for (;;) {
++      uint32_t retired_fence = 0u;
++      const bool have_retired =
++         backend->query_retired_fence &&
++         backend->query_retired_fence(dev, &retired_fence);
++      if (have_retired && retired_fence != 0u)
++         tu_darwin_arbiter_observe_retired_fence(arb, retired_fence);
++
++      uint32_t wait_fence = 0u;
++      pthread_mutex_lock(&ctx->lock);
++
++      /* Strictly retire slots only when the observed GPU fence has reached them. */
++      if (have_retired) {
++         for (uint32_t i = 0; i < NATIVE2D_RING_SLOTS; ++i) {
++            struct native2d_ring_slot *s = &ctx->slots[i];
++            if (s->in_use && s->retire_fence != 0u &&
++                tu_darwin_fence_reached(retired_fence, s->retire_fence)) {
++               s->in_use = false;
++               s->retire_fence = 0u;
++               ctx->ring_reclaims++;
++            }
++         }
++      }
++
++      /* Pick next free slot. */
++      int chosen = -1;
++      for (uint32_t step = 0; step < NATIVE2D_RING_SLOTS; ++step) {
++         const uint32_t idx = (ctx->next_slot_hint + step) % NATIVE2D_RING_SLOTS;
++         if (!ctx->slots[idx].in_use) {
++            chosen = (int)idx;
++            break;
++         }
++      }
++
++      if (chosen >= 0) {
++         struct native2d_ring_slot *s = &ctx->slots[chosen];
++         s->in_use = true;
++         s->retire_fence = 0u;
++         ctx->next_slot_hint = ((uint32_t)chosen + 1u) % NATIVE2D_RING_SLOTS;
++         pthread_mutex_unlock(&ctx->lock);
++
++         /* Lazily allocate & map BOs outside any arbiter lock. */
++         if (!s->cs_bo) {
++            VkResult r = tu_bo_init_new(dev, NULL, &s->cs_bo, NATIVE2D_CS_BO_BYTES,
++                                        (enum tu_bo_alloc_flags)(TU_BO_ALLOC_INTERNAL_RESOURCE |
++                                                                 TU_BO_ALLOC_GPU_READ_ONLY),
++                                        "native2d-cs");
++            if (r == VK_SUCCESS)
++               r = tu_bo_map(dev, s->cs_bo, NULL);
++            if (r != VK_SUCCESS || !s->cs_bo->map) {
++               if (s->cs_bo) {
++                  tu_bo_finish(dev, s->cs_bo);
++                  s->cs_bo = NULL;
++               }
++               pthread_mutex_lock(&ctx->lock);
++               s->in_use = false;
++               pthread_mutex_unlock(&ctx->lock);
++               return TU_DARWIN_METAL_ERROR_OOM;
++            }
++         }
++         if (!s->desc_bo) {
++            VkResult r = tu_bo_init_new(dev, NULL, &s->desc_bo, NATIVE2D_DESC_BO_BYTES,
++                                        (enum tu_bo_alloc_flags)(TU_BO_ALLOC_INTERNAL_RESOURCE |
++                                                                 TU_BO_ALLOC_GPU_READ_ONLY),
++                                        "native2d-desc");
++            if (r == VK_SUCCESS)
++               r = tu_bo_map(dev, s->desc_bo, NULL);
++            if (r != VK_SUCCESS || !s->desc_bo->map) {
++               if (s->desc_bo) {
++                  tu_bo_finish(dev, s->desc_bo);
++                  s->desc_bo = NULL;
++               }
++               pthread_mutex_lock(&ctx->lock);
++               s->in_use = false;
++               pthread_mutex_unlock(&ctx->lock);
++               return TU_DARWIN_METAL_ERROR_OOM;
++            }
++         }
++
++         *out_slot_idx = (uint32_t)chosen;
++         return TU_DARWIN_METAL_OK;
++      }
++
++      /* All slots are in flight: find oldest retire_fence and wait WITHOUT holding locks. */
++      for (uint32_t i = 0; i < NATIVE2D_RING_SLOTS; ++i) {
++         const uint32_t f = ctx->slots[i].retire_fence;
++         if (f != 0u && (wait_fence == 0u || tu_darwin_fence_reached(wait_fence, f)))
++            wait_fence = f;
++      }
++      ctx->ring_waits++;
++      pthread_mutex_unlock(&ctx->lock);
++
++      if (wait_fence == 0u || !backend->wait_fence)
++         return TU_DARWIN_METAL_ERROR_OOM;
++      int32_t wrc = backend->wait_fence(dev, wait_fence, UINT64_MAX);
++      if (wrc != 0)
++         return TU_DARWIN_METAL_ERROR_DEVICE_LOST;
++      /* Mark observed fence so the next loop iteration reclaims the waited slot
++       * even if shared status page is unavailable in mock backends. */
++      tu_darwin_arbiter_observe_retired_fence(arb, wait_fence);
++      pthread_mutex_lock(&ctx->lock);
++      for (uint32_t i = 0; i < NATIVE2D_RING_SLOTS; ++i) {
++         if (ctx->slots[i].in_use && ctx->slots[i].retire_fence != 0u &&
++             tu_darwin_fence_reached(wait_fence, ctx->slots[i].retire_fence)) {
++            ctx->slots[i].in_use = false;
++            ctx->slots[i].retire_fence = 0u;
++            ctx->ring_reclaims++;
++         }
++      }
++      pthread_mutex_unlock(&ctx->lock);
++   }
++}
++
++static void
++native2d_release_unused_slot(struct native2d_device_ctx *ctx, uint32_t slot_idx)
++{
++   pthread_mutex_lock(&ctx->lock);
++   ctx->slots[slot_idx].in_use = false;
++   ctx->slots[slot_idx].retire_fence = 0u;
++   pthread_mutex_unlock(&ctx->lock);
++}
++
++static void
++native2d_arm_slot_fence(struct native2d_device_ctx *ctx, uint32_t slot_idx, uint32_t fence)
++{
++   pthread_mutex_lock(&ctx->lock);
++   if (fence == 0u) {
++      ctx->slots[slot_idx].in_use = false;
++      ctx->slots[slot_idx].retire_fence = 0u;
++   } else {
++      ctx->slots[slot_idx].retire_fence = fence;
++   }
++   pthread_mutex_unlock(&ctx->lock);
++}
++
++static void
++native2d_add_manifest_access(struct tu_darwin_arbiter_access *accesses,
++                             uint32_t *count,
++                             bool *complete,
++                             const struct tu_image *img,
++                             uint32_t flags,
++                             uint64_t cpu_tag)
++{
++   if (!img || !img->mem || !img->mem->bo)
++      return;
++#ifdef TU_HAS_DARWIN
++   const uint64_t handle = img->mem->bo->darwin_handle;
++#else
++   const uint64_t handle = img->mem->bo->gem_handle;
++#endif
++   if (handle == 0u)
++      return;
++
++   const uint64_t off_p = img->mem_offset >> 12;
++   const uint64_t size_bytes = img->total_size ? img->total_size : img->mem->bo->size;
++   uint64_t end_p = (img->mem_offset + size_bytes + 4095ull) >> 12;
++   const uint64_t bo_pages = img->mem->bo->size >> 12;
++   if (bo_pages > 0u && end_p > bo_pages)
++      end_p = bo_pages;
++   if (off_p > UINT32_MAX || end_p <= off_p) {
++      *complete = false;
++      return;
++   }
++   const uint32_t offset_pages = (uint32_t)off_p;
++   const uint32_t page_count = (uint32_t)(end_p - off_p);
++
++   for (uint32_t i = 0; i < *count; ++i) {
++      if (accesses[i].handle == handle) {
++         const uint32_t start = MIN2(accesses[i].offset_pages, offset_pages);
++         const uint32_t end_a = accesses[i].offset_pages + accesses[i].page_count;
++         const uint32_t end_b = offset_pages + page_count;
++         const uint32_t end = MAX2(end_a, end_b);
++         accesses[i].offset_pages = start;
++         accesses[i].page_count = end - start;
++         accesses[i].flags |= flags;
++         /* If either access requests forced maintenance (cpu_tag == 0), preserve 0. */
++         if (cpu_tag == 0u)
++            accesses[i].cpu_tag = 0u;
++         return;
++      }
++   }
++
++   if (*count >= NATIVE2D_MAX_MANIFEST_ACCESSES) {
++      *complete = false;
++      return;
++   }
++
++   struct tu_darwin_arbiter_access *a = &accesses[(*count)++];
++   a->handle = handle;
++   a->offset_pages = offset_pages;
++   a->page_count = page_count;
++   a->flags = flags;
++   a->reserved = 0u;
++   a->cpu_tag = cpu_tag;
++}
++
++static void
++native2d_build_fdl_view(struct tu_device *dev, const struct tu_image *img,
++                        uint32_t layer, struct fdl6_view *out_view)
++{
++   const struct fdl_layout *layouts[3] = { &img->layout[0], NULL, NULL };
++   struct fdl_view_args args = {};
++   args.iova = img->iova;
++   args.base_array_layer = layer;
++   args.base_miplevel = 0u;
++   args.layer_count = 1u;
++   args.level_count = 1u;
++   args.format = vk_format_to_pipe_format(img->vk.format);
++   args.type = FDL_VIEW_TYPE_2D;
++   args.swiz[0] = PIPE_SWIZZLE_X;
++   args.swiz[1] = PIPE_SWIZZLE_Y;
++   args.swiz[2] = PIPE_SWIZZLE_Z;
++   args.swiz[3] = PIPE_SWIZZLE_W;
++
++   fdl6_view_init<A7XX>(out_view, layouts, &args, dev->use_z24uint_s8uint);
++}
++
++static bool
++native2d_sync_has_cycle(const struct tu_darwin_metal_sync_info *sync_info)
++{
++   if (!sync_info || sync_info->wait_count == 0u || sync_info->signal_count == 0u)
++      return false;
++   for (uint32_t w = 0; w < sync_info->wait_count; ++w) {
++      for (uint32_t s = 0; s < sync_info->signal_count; ++s) {
++         if (sync_info->waits[w].sync &&
++             sync_info->waits[w].sync == sync_info->signals[s].sync)
++            return true;
++      }
++   }
++   return false;
++}
++
++/* ============================================================================
++ * 6. Public C Entry Points
++ * ============================================================================ */
++
++extern "C" __attribute__((visibility("default"))) bool
++tu_darwin_metal_native2d_supported(VkDevice vk_device,
++                                   const struct tu_darwin_metal_quad_batch *batch,
++                                   int32_t *out_reason)
++{
++   int32_t reason = TU_DARWIN_METAL_OK;
++
++   /* Unreachable when TU_DARWIN_NATIVE_2D is unset or 0 (lazy read, N0 §3.6). */
++   if (!tu_darwin_arbiter_env_enabled()) {
++      reason = TU_DARWIN_METAL_FALLBACK_DISABLED;
++      goto done;
++   }
++
++   if (!vk_device) {
++      reason = TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_ABI;
++      goto done;
++   }
++
++   {
++      VK_FROM_HANDLE(tu_device, dev, vk_device);
++      if (!dev) {
++         reason = TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_ABI;
++         goto done;
++      }
++
++      if (!tu_darwin_arbiter_get_backend(dev)) {
++         reason = TU_DARWIN_METAL_FALLBACK_NO_BACKEND;
++         goto done;
++      }
++
++      /* Check primary kernel queue arbiter reset state (queue 0). */
++      struct tu_darwin_arbiter *arb = tu_darwin_arbiter_for_device_queue(dev, 0u);
++      if (!arb || !tu_darwin_arbiter_is_native_allowed(arb)) {
++         reason = TU_DARWIN_METAL_FALLBACK_GPU_RESET;
++         goto done;
++      }
++
++      bool needs_tint = false;
++      reason = native2d_validate_batch(dev, batch, &needs_tint);
++      if (reason == TU_DARWIN_METAL_OK && needs_tint && !dev->compiler)
++         reason = TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_CAP;
++   }
++
++done:
++   if (out_reason)
++      *out_reason = reason;
++   return reason == TU_DARWIN_METAL_OK;
++}
++
++extern "C" __attribute__((visibility("default"))) int32_t
++tu_darwin_metal_native2d_submit(VkQueue vk_queue,
++                                const struct tu_darwin_metal_quad_batch *batch,
++                                const struct tu_darwin_metal_sync_info *sync_info)
++{
++   /* Fast exit: completely unreachable when TU_DARWIN_NATIVE_2D is unset/0. */
++   if (!tu_darwin_arbiter_env_enabled())
++      return TU_DARWIN_METAL_FALLBACK_DISABLED;
++
++   if (!vk_queue || !batch)
++      return TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_ABI;
++
++   VK_FROM_HANDLE(tu_queue, queue, vk_queue);
++   if (!queue || !queue->device)
++      return TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_ABI;
++   struct tu_device *dev = queue->device;
++
++   struct native2d_device_ctx *ctx = native2d_get_device_ctx(dev, true);
++   if (!ctx)
++      return TU_DARWIN_METAL_ERROR_OOM;
++
++   const struct tu_darwin_arbiter_backend_ops *backend =
++      tu_darwin_arbiter_get_backend(dev);
++   if (!backend || !backend->submit_ib) {
++      native2d_note_fallback(ctx, TU_DARWIN_METAL_FALLBACK_NO_BACKEND);
++      return TU_DARWIN_METAL_FALLBACK_NO_BACKEND;
++   }
++
++   struct tu_darwin_arbiter *arb = tu_darwin_arbiter_for_queue(queue);
++   if (!arb) {
++      native2d_note_fallback(ctx, TU_DARWIN_METAL_FALLBACK_NO_BACKEND);
++      return TU_DARWIN_METAL_FALLBACK_NO_BACKEND;
++   }
++
++   if (!tu_darwin_arbiter_is_native_allowed(arb)) {
++      native2d_note_fallback(ctx, TU_DARWIN_METAL_FALLBACK_GPU_RESET);
++      return TU_DARWIN_METAL_FALLBACK_GPU_RESET;
++   }
++
++   /* ---- Phase 1: Whole-CB validation (ZERO PM4, ZERO ticket, ZERO side effects) ---- */
++   bool needs_tint = false;
++   int32_t rc = native2d_validate_batch(dev, batch, &needs_tint);
++   if (rc != TU_DARWIN_METAL_OK) {
++      native2d_note_fallback(ctx, rc);
++      return rc;
++   }
++
++   if (sync_info) {
++      if (sync_info->version != TU_DARWIN_METAL_SYNC_INFO_VERSION ||
++          sync_info->reserved != 0u ||
++          (sync_info->wait_count > 0u && !sync_info->waits) ||
++          (sync_info->signal_count > 0u && !sync_info->signals)) {
++         native2d_note_fallback(ctx, TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_ABI);
++         return TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_ABI;
++      }
++      if (native2d_sync_has_cycle(sync_info)) {
++         native2d_note_fallback(ctx, TU_DARWIN_METAL_FALLBACK_UNSYNCED_WAIT);
++         return TU_DARWIN_METAL_FALLBACK_UNSYNCED_WAIT;
++      }
++      if (sync_info->wait_count > 0u) {
++         if (!backend->check_waits_committed ||
++             !backend->check_waits_committed(dev, sync_info->waits,
++                                             sync_info->wait_count)) {
++            native2d_note_fallback(ctx, TU_DARWIN_METAL_FALLBACK_UNSYNCED_WAIT);
++            return TU_DARWIN_METAL_FALLBACK_UNSYNCED_WAIT;
++         }
++      }
++   }
++
++   /* Ensure tinted FS shader if required before emitting any PM4. */
++   const struct ir3_shader_variant *tint_fs = NULL;
++   uint64_t tint_fs_iova = 0u;
++   if (needs_tint) {
++      pthread_mutex_lock(&ctx->lock);
++      const bool ok = native2d_ensure_tinted_fs_locked(ctx);
++      if (ok) {
++         tint_fs = ctx->tint_fs_variant;
++         tint_fs_iova = ctx->tint_fs_iova;
++      }
++      pthread_mutex_unlock(&ctx->lock);
++      if (!ok) {
++         native2d_note_fallback(ctx, TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_CAP);
++         return TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_CAP;
++      }
++   }
++
++   /* ---- Phase 2: Resolve FDL6 descriptors & Method 19 manifest accesses ---- */
++   VK_FROM_HANDLE(tu_image, dst_img, (VkImage)(uintptr_t)batch->dst_image);
++   struct fdl6_view dst_view = {};
++   native2d_build_fdl_view(dev, dst_img, batch->dst_layer, &dst_view);
++
++   struct tu_darwin_metal_resolved_dst rdst = {};
++   rdst.base_iova = tu_layer_address(&dst_view, 0u);
++   rdst.pitch = dst_view.pitch;
++   rdst.layer_size = dst_view.layer_size;
++   rdst.ubwc_enabled = dst_view.ubwc_enabled;
++   if (dst_view.ubwc_enabled) {
++      rdst.ubwc_iova = tu_layer_flag_address(&dst_view, 0u);
++      rdst.flag_buffer_pitch = dst_view.FLAG_BUFFER_PITCH;
++   }
++   rdst.rb_mrt_buf_info = dst_view.RB_MRT_BUF_INFO;
++   rdst.width = dst_img->vk.extent.width;
++   rdst.height = dst_img->vk.extent.height;
++   rdst.is_srgb = (dst_img->vk.format == VK_FORMAT_B8G8R8A8_SRGB);
++
++   struct tu_darwin_metal_resolved_src *rsrcs = NULL;
++   if (batch->quad_count > 0u) {
++      rsrcs = (struct tu_darwin_metal_resolved_src *)
++         calloc(batch->quad_count, sizeof(*rsrcs));
++      if (!rsrcs)
++         return TU_DARWIN_METAL_ERROR_OOM;
++   }
++
++   struct tu_darwin_arbiter_access accesses[NATIVE2D_MAX_MANIFEST_ACCESSES] = {};
++   uint32_t access_count = 0u;
++   bool manifest_complete = true;
++
++   bool dst_reads = (batch->load_op == TU_DARWIN_METAL_LOAD_OP_LOAD);
++   for (uint32_t i = 0; i < batch->quad_count; ++i) {
++      const struct tu_darwin_metal_quad *q = &batch->quads[i];
++      if (q->blend_mode == TU_DARWIN_METAL_BLEND_SRC_OVER_PREMULT)
++         dst_reads = true;
++      if ((q->flags & TU_DARWIN_METAL_QUAD_FLAG_SOLID_COLOR) == 0u) {
++         VK_FROM_HANDLE(tu_image, src_img, (VkImage)(uintptr_t)q->src_image);
++         struct fdl6_view src_view = {};
++         native2d_build_fdl_view(dev, src_img, q->src_layer, &src_view);
++         memcpy(rsrcs[i].tex_const, src_view.descriptor, sizeof(rsrcs[i].tex_const));
++         rsrcs[i].image_key = q->src_image;
++         native2d_add_manifest_access(accesses, &access_count, &manifest_complete,
++                                      src_img, TU_DARWIN_ARBITER_ACCESS_READ, 0u);
++      }
++   }
++
++   /* GPU -> DPU / IOSurface explicit cache maintenance & ownership handoff:
++    * When DPU_HANDOFF is requested, cpu_tag is forced to 0 so the kernel
++    * unconditionally performs cache clean/invalidate and ownership handoff. */
++   const uint32_t dst_access_flags =
++      TU_DARWIN_ARBITER_ACCESS_WRITE |
++      (dst_reads ? TU_DARWIN_ARBITER_ACCESS_READ : 0u);
++   const uint64_t dst_tag =
++      (batch->flags & TU_DARWIN_METAL_BATCH_FLAG_DPU_HANDOFF) ? 0u : batch->dst_cpu_tag;
++   native2d_add_manifest_access(accesses, &access_count, &manifest_complete,
++                                dst_img, dst_access_flags, dst_tag);
++
++   /* ---- Phase 3: Acquire Fence-Retired Ring Slot & Emit A7XX PM4 ---- */
++   uint32_t slot_idx = 0u;
++   rc = native2d_acquire_ring_slot(ctx, arb, backend, &slot_idx);
++   if (rc != TU_DARWIN_METAL_OK) {
++      free(rsrcs);
++      return rc;
++   }
++
++   struct native2d_ring_slot *slot = &ctx->slots[slot_idx];
++   struct tu_cs cs = {};
++   struct tu_cs desc_cs = {};
++   uint32_t *cs_start = (uint32_t *)slot->cs_bo->map;
++   uint32_t *desc_start = (uint32_t *)slot->desc_bo->map;
++   const uint32_t cs_dwords = NATIVE2D_CS_BO_BYTES / (uint32_t)sizeof(uint32_t);
++   const uint32_t desc_dwords = NATIVE2D_DESC_BO_BYTES / (uint32_t)sizeof(uint32_t);
++   tu_cs_init_external(&cs, dev, cs_start, cs_start + cs_dwords,
++                       slot->cs_bo->iova, true);
++   tu_cs_begin(&cs);
++   tu_cs_reserve_space(&cs, cs_dwords);
++   tu_cs_init_external(&desc_cs, dev, desc_start, desc_start + desc_dwords,
++                       slot->desc_bo->iova, true);
++   tu_cs_begin(&desc_cs);
++   tu_cs_reserve_space(&desc_cs, desc_dwords);
++
++   struct tu_darwin_metal_emit_ctx ectx = {};
++   ectx.device = dev;
++   ectx.vs_blit = dev->global_shader_variants[GLOBAL_SH_VS_BLIT];
++   ectx.vs_blit_iova = dev->global_shader_va[GLOBAL_SH_VS_BLIT];
++   ectx.fs_blit = dev->global_shader_variants[GLOBAL_SH_FS_BLIT];
++   ectx.fs_blit_iova = dev->global_shader_va[GLOBAL_SH_FS_BLIT];
++   ectx.fs_tint = tint_fs;
++   ectx.fs_tint_iova = tint_fs_iova;
++   ectx.vs_clear = dev->global_shader_variants[GLOBAL_SH_VS_CLEAR];
++   ectx.vs_clear_iova = dev->global_shader_va[GLOBAL_SH_VS_CLEAR];
++   ectx.fs_clear1 = dev->global_shader_variants[GLOBAL_SH_FS_CLEAR0 + 1];
++   ectx.fs_clear1_iova = dev->global_shader_va[GLOBAL_SH_FS_CLEAR0 + 1];
++   ectx.seqno_dummy_iova = dev->global_bo->iova + gb_offset(seqno_dummy);
++   ectx.ccu_color_offset = dev->physical_device->config_sysmem.color_ccu_offset;
++   ectx.ccu_depth_offset = dev->physical_device->config_sysmem.depth_ccu_offset;
++   ectx.has_gmem_fast_clear = dev->physical_device->info->props.has_gmem_fast_clear;
++   ectx.has_hw_bin_scaling = dev->physical_device->info->props.has_hw_bin_scaling;
++
++   rc = tu_darwin_metal_emit_batch_pm4(&cs, &desc_cs, &ectx, batch, &rdst, rsrcs);
++   free(rsrcs);
++   if (rc != TU_DARWIN_METAL_OK) {
++      native2d_release_unused_slot(ctx, slot_idx);
++      return rc;
++   }
++
++   const uint32_t cs_bytes = tu_cs_get_size(&cs) * (uint32_t)sizeof(uint32_t);
++   struct tu_darwin_arbiter_ib ib = {};
++#ifdef TU_HAS_DARWIN
++   ib.handle = slot->cs_bo->darwin_handle;
++#else
++   ib.handle = slot->cs_bo->gem_handle;
++#endif
++   ib.iova = slot->cs_bo->iova;
++   ib.bytes = cs_bytes;
++
++   /* ---- Phase 4: Linearized Arbiter Ticket -> Method 19 -> Signal Publish ---- */
++   uint64_t ticket = 0u;
++   const int arb_rc = tu_darwin_arbiter_acquire(arb, TU_DARWIN_ARBITER_PATH_NATIVE, &ticket);
++   if (arb_rc != TU_DARWIN_ARBITER_OK) {
++      native2d_release_unused_slot(ctx, slot_idx);
++      const int32_t fb = (arb_rc == TU_DARWIN_ARBITER_ERR_GPU_RESET)
++         ? TU_DARWIN_METAL_FALLBACK_GPU_RESET
++         : TU_DARWIN_METAL_FALLBACK_DISABLED;
++      native2d_note_fallback(ctx, fb);
++      return fb;
++   }
++
++   pthread_mutex_lock(&ctx->lock);
++   const uint64_t seq = ++ctx->manifest_seq;
++   pthread_mutex_unlock(&ctx->lock);
++
++   uint32_t fence = 0u;
++   const int32_t submit_rc = backend->submit_ib(queue, &ib, 1u, accesses,
++                                                access_count, manifest_complete,
++                                                seq, &fence);
++   if (submit_rc != 0) {
++      tu_darwin_arbiter_cancel(arb, ticket, TU_DARWIN_ARBITER_CANCEL_SUBMIT_ERR);
++      native2d_release_unused_slot(ctx, slot_idx);
++      return TU_DARWIN_METAL_ERROR_DEVICE_LOST;
++   }
++
++   /* Publish kernel fence onto shared vk_sync timeline before releasing ticket turn. */
++   if (sync_info && sync_info->signal_count > 0u && backend->publish_signals) {
++      backend->publish_signals(dev, sync_info->signals, sync_info->signal_count, fence);
++   }
++
++   native2d_arm_slot_fence(ctx, slot_idx, fence);
++   tu_darwin_arbiter_release(arb, ticket, fence);
++
++   if (sync_info) {
++      if (sync_info->out_fence)
++         *sync_info->out_fence = fence;
++      if (sync_info->out_ticket)
++         *sync_info->out_ticket = ticket;
++   }
++   return TU_DARWIN_METAL_OK;
++}
++
++extern "C" __attribute__((visibility("default"))) bool
++tu_darwin_metal_requalify_after_reset(VkQueue vk_queue,
++                                      uint64_t expected_reset_epoch)
++{
++   if (!vk_queue)
++      return false;
++   VK_FROM_HANDLE(tu_queue, queue, vk_queue);
++   if (!queue || !queue->device)
++      return false;
++   return tu_darwin_arbiter_device_requalify(queue->device, queue->msm_queue_id,
++                                             expected_reset_epoch);
++}
++
++extern "C" __attribute__((visibility("default"))) void
++tu_darwin_metal_get_stats(VkQueue vk_queue,
++                          struct tu_darwin_metal_stats *out_stats)
++{
++   if (!out_stats)
++      return;
++   memset(out_stats, 0, sizeof(*out_stats));
++   if (!vk_queue)
++      return;
++
++   VK_FROM_HANDLE(tu_queue, queue, vk_queue);
++   if (!queue || !queue->device)
++      return;
++
++   struct tu_darwin_arbiter *arb = tu_darwin_arbiter_for_queue(queue);
++   if (arb) {
++      struct tu_darwin_arbiter_stats astats = {};
++      tu_darwin_arbiter_get_stats(arb, &astats);
++      out_stats->native_submits = astats.native_submits;
++      out_stats->m2v_submits = astats.m2v_submits;
++      out_stats->reset_epoch = astats.reset_epoch;
++      out_stats->reset_disabled = astats.reset_disabled;
++      out_stats->last_fence = astats.last_submitted_fence;
++   }
++
++   struct native2d_device_ctx *ctx = native2d_get_device_ctx(queue->device, false);
++   if (ctx) {
++      pthread_mutex_lock(&ctx->lock);
++      out_stats->fallback_disabled = ctx->fallback_disabled;
++      out_stats->fallback_gpu_reset = ctx->fallback_gpu_reset;
++      out_stats->fallback_abi = ctx->fallback_abi;
++      out_stats->fallback_cap = ctx->fallback_cap;
++      out_stats->fallback_unsynced_wait = ctx->fallback_unsynced_wait;
++      out_stats->fallback_no_backend = ctx->fallback_no_backend;
++      out_stats->ring_reclaims = ctx->ring_reclaims;
++      out_stats->ring_waits = ctx->ring_waits;
++      pthread_mutex_unlock(&ctx->lock);
++   }
++}
+diff --git a/src/freedreno/vulkan/tu_darwin_metal.h b/src/freedreno/vulkan/tu_darwin_metal.h
+new file mode 100644
+index 0000000..a305a75
+--- /dev/null
++++ b/src/freedreno/vulkan/tu_darwin_metal.h
+@@ -0,0 +1,395 @@
++/*
++ * Copyright © 2026 UniXNU Project
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef TU_DARWIN_METAL_H
++#define TU_DARWIN_METAL_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++#define TU_DARWIN_METAL_STATIC_ASSERT(cond, msg) static_assert((cond), msg)
++#define TU_DARWIN_METAL_ALIGNOF(type) alignof(type)
++#else
++#define TU_DARWIN_METAL_STATIC_ASSERT(cond, msg) _Static_assert((cond), msg)
++#define TU_DARWIN_METAL_ALIGNOF(type) _Alignof(type)
++#endif
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Forward declarations so C/ObjC++/Rust-bindgen callers do not need full Vulkan headers. */
++#ifndef VK_DEFINE_HANDLE
++typedef struct VkDevice_T *VkDevice;
++typedef struct VkQueue_T *VkQueue;
++#endif
++
++struct tu_cs;
++struct tu_device;
++struct vk_sync_wait;
++struct vk_sync_signal;
++
++/* ============================================================================
++ * 1. MetalPipelineLayout v1 (Frozen contract N0 §3.2)
++ * ============================================================================
++ * Fixed C / #[repr(C)] ABI, version = 1, alignof == 8, zero implicit padding.
++ * Any unknown version, translator_abi mismatch, or out-of-range binding MUST
++ * trigger whole-unit fallback to m2v before any PM4 emission.
++ */
++
++#define TU_DARWIN_METAL_PIPELINE_LAYOUT_VERSION 1u
++
++#define TU_DARWIN_METAL_LAYOUT_FLAG_Y_FLIP      (1u << 0)
++#define TU_DARWIN_METAL_LAYOUT_FLAG_DEPTH_0_1   (1u << 1)
++#define TU_DARWIN_METAL_LAYOUT_KNOWN_FLAGS      \
++   (TU_DARWIN_METAL_LAYOUT_FLAG_Y_FLIP | TU_DARWIN_METAL_LAYOUT_FLAG_DEPTH_0_1)
++
++#define TU_DARWIN_METAL_PUSH_STAGE_VS           (1u << 0)
++#define TU_DARWIN_METAL_PUSH_STAGE_FS           (1u << 1)
++#define TU_DARWIN_METAL_PUSH_KNOWN_STAGES       \
++   (TU_DARWIN_METAL_PUSH_STAGE_VS | TU_DARWIN_METAL_PUSH_STAGE_FS)
++
++#define TU_DARWIN_METAL_BINDING_UNBOUND         0xFFFFu
++#define TU_DARWIN_METAL_BINDING_MAX_INDEX       254u /* 0..254; 255 reserved (0xFFFF sentinel) */
++#define TU_DARWIN_METAL_BINDING_MAX_SET         15u  /* 0..15 */
++
++#define TU_DARWIN_METAL_VS_BUFFER_SLOTS         31u
++#define TU_DARWIN_METAL_FS_BUFFER_SLOTS         31u
++#define TU_DARWIN_METAL_FS_TEXTURE_SLOTS        32u
++#define TU_DARWIN_METAL_FS_SAMPLER_SLOTS        16u
++
++enum tu_darwin_metal_binding_kind {
++   TU_DARWIN_METAL_KIND_UBO         = 0u,
++   TU_DARWIN_METAL_KIND_SSBO        = 1u,
++   TU_DARWIN_METAL_KIND_SAMPLED_IMG = 2u,
++   TU_DARWIN_METAL_KIND_STORAGE_IMG = 3u,
++   TU_DARWIN_METAL_KIND_SAMPLER     = 4u,
++   TU_DARWIN_METAL_KIND_MAX         = 4u,
++};
++
++/* Pack a uint16_t binding entry:
++ *   bits  0..7 : binding (0..254)
++ *   bits  8..11: set (0..15)
++ *   bits 12..14: kind (0..4)
++ *   bit  15    : has_dynamic_offset (0/1)
++ * Returns TU_DARWIN_METAL_BINDING_UNBOUND (0xFFFF) on out-of-range input. */
++static inline uint16_t
++tu_darwin_metal_binding_pack(uint8_t set, uint8_t binding, uint8_t kind,
++                             bool has_dynamic_offset)
++{
++   if (set > TU_DARWIN_METAL_BINDING_MAX_SET ||
++       binding > TU_DARWIN_METAL_BINDING_MAX_INDEX ||
++       kind > TU_DARWIN_METAL_KIND_MAX)
++      return TU_DARWIN_METAL_BINDING_UNBOUND;
++   return (uint16_t)(((uint16_t)binding) |
++                     ((uint16_t)(set & 0x0Fu) << 8) |
++                     ((uint16_t)(kind & 0x07u) << 12) |
++                     (has_dynamic_offset ? (uint16_t)(1u << 15) : 0u));
++}
++
++static inline uint8_t
++tu_darwin_metal_binding_index(uint16_t entry)
++{
++   return (uint8_t)(entry & 0xFFu);
++}
++
++static inline uint8_t
++tu_darwin_metal_binding_set(uint16_t entry)
++{
++   return (uint8_t)((entry >> 8) & 0x0Fu);
++}
++
++static inline uint8_t
++tu_darwin_metal_binding_kind(uint16_t entry)
++{
++   return (uint8_t)((entry >> 12) & 0x07u);
++}
++
++static inline bool
++tu_darwin_metal_binding_has_dynamic_offset(uint16_t entry)
++{
++   return (entry & (1u << 15)) != 0u;
++}
++
++typedef struct tu_darwin_metal_pipeline_layout {
++   uint32_t version;                                         /* +0   (must be 1) */
++   uint32_t flags;                                           /* +4   (Y_FLIP | DEPTH_0_1) */
++   uint64_t translator_abi;                                  /* +8   (FNV-1a/SHA-256 prefix) */
++   uint16_t push_constant_bytes;                             /* +16 */
++   uint16_t push_constant_stages;                            /* +18  (VS=1, FS=2) */
++   uint32_t reserved;                                        /* +20  (must be 0) */
++   uint16_t vs_buffer[TU_DARWIN_METAL_VS_BUFFER_SLOTS];      /* +24  (62 B) */
++   uint16_t fs_buffer[TU_DARWIN_METAL_FS_BUFFER_SLOTS];      /* +86  (62 B) */
++   uint16_t fs_texture[TU_DARWIN_METAL_FS_TEXTURE_SLOTS];    /* +148 (64 B) */
++   uint16_t fs_sampler[TU_DARWIN_METAL_FS_SAMPLER_SLOTS];    /* +212 (32 B) */
++   uint32_t pad_tail;                                        /* +244 (must be 0) */
++} MetalPipelineLayout;
++
++TU_DARWIN_METAL_STATIC_ASSERT(sizeof(MetalPipelineLayout) == 248, "MetalPipelineLayout size");
++TU_DARWIN_METAL_STATIC_ASSERT(TU_DARWIN_METAL_ALIGNOF(MetalPipelineLayout) == 8, "MetalPipelineLayout align");
++TU_DARWIN_METAL_STATIC_ASSERT(offsetof(MetalPipelineLayout, version) == 0, "offset version");
++TU_DARWIN_METAL_STATIC_ASSERT(offsetof(MetalPipelineLayout, flags) == 4, "offset flags");
++TU_DARWIN_METAL_STATIC_ASSERT(offsetof(MetalPipelineLayout, translator_abi) == 8, "offset translator_abi");
++TU_DARWIN_METAL_STATIC_ASSERT(offsetof(MetalPipelineLayout, push_constant_bytes) == 16, "offset push_constant_bytes");
++TU_DARWIN_METAL_STATIC_ASSERT(offsetof(MetalPipelineLayout, push_constant_stages) == 18, "offset push_constant_stages");
++TU_DARWIN_METAL_STATIC_ASSERT(offsetof(MetalPipelineLayout, reserved) == 20, "offset reserved");
++TU_DARWIN_METAL_STATIC_ASSERT(offsetof(MetalPipelineLayout, vs_buffer) == 24, "offset vs_buffer");
++TU_DARWIN_METAL_STATIC_ASSERT(offsetof(MetalPipelineLayout, fs_buffer) == 86, "offset fs_buffer");
++TU_DARWIN_METAL_STATIC_ASSERT(offsetof(MetalPipelineLayout, fs_texture) == 148, "offset fs_texture");
++TU_DARWIN_METAL_STATIC_ASSERT(offsetof(MetalPipelineLayout, fs_sampler) == 212, "offset fs_sampler");
++TU_DARWIN_METAL_STATIC_ASSERT(offsetof(MetalPipelineLayout, pad_tail) == 244, "offset pad_tail");
++
++/* ============================================================================
++ * 2. Native 2D BGRA8 Quad Batch v1 (N4.1)
++ * ============================================================================ */
++
++#define TU_DARWIN_METAL_QUAD_BATCH_VERSION  1u
++#define TU_DARWIN_METAL_SYNC_INFO_VERSION   1u
++#define TU_DARWIN_METAL_MAX_QUADS_PER_BATCH 512u
++#define TU_DARWIN_METAL_MAX_DIM             16384u
++
++enum tu_darwin_metal_blend_mode {
++   TU_DARWIN_METAL_BLEND_OPAQUE           = 0u, /* copy (blend disabled) */
++   TU_DARWIN_METAL_BLEND_SRC_OVER_PREMULT = 1u, /* src * 1 + dst * (1 - src_a) */
++};
++
++enum tu_darwin_metal_filter {
++   TU_DARWIN_METAL_FILTER_NEAREST = 0u,
++   TU_DARWIN_METAL_FILTER_LINEAR  = 1u,
++};
++
++enum tu_darwin_metal_load_op {
++   TU_DARWIN_METAL_LOAD_OP_LOAD      = 0u,
++   TU_DARWIN_METAL_LOAD_OP_CLEAR     = 1u,
++   TU_DARWIN_METAL_LOAD_OP_DONT_CARE = 2u,
++};
++
++enum tu_darwin_metal_store_op {
++   TU_DARWIN_METAL_STORE_OP_STORE     = 0u,
++   TU_DARWIN_METAL_STORE_OP_DONT_CARE = 1u,
++};
++
++enum tu_darwin_metal_batch_flags {
++   TU_DARWIN_METAL_BATCH_FLAG_HAS_VIEWPORT = 1u << 0,
++   TU_DARWIN_METAL_BATCH_FLAG_HAS_SCISSOR  = 1u << 1,
++   TU_DARWIN_METAL_BATCH_FLAG_DPU_HANDOFF  = 1u << 2, /* explicit cache maintenance + DPU/IOSurface visibility */
++   TU_DARWIN_METAL_BATCH_FLAG_DST_SRGB     = 1u << 3, /* dst image is BGRA8_SRGB */
++   TU_DARWIN_METAL_BATCH_KNOWN_FLAGS       = 0x0Fu,
++};
++
++enum tu_darwin_metal_quad_flags {
++   TU_DARWIN_METAL_QUAD_FLAG_SOLID_COLOR = 1u << 0, /* solid fill using color[0..3]; src_image must be 0 */
++   TU_DARWIN_METAL_QUAD_FLAG_HAS_SCISSOR = 1u << 1, /* per-quad scissor intersected with batch scissor */
++   TU_DARWIN_METAL_QUAD_FLAG_HAS_COLOR   = 1u << 2, /* modulate sampled texture by color[0..3] */
++   TU_DARWIN_METAL_QUAD_KNOWN_FLAGS      = 0x07u,
++};
++
++/* Positive values => whole-CB fallback to m2v with zero PM4 emitted.
++ * Negative values => hard runtime error. */
++enum tu_darwin_metal_result {
++   TU_DARWIN_METAL_OK                       =  0,
++   TU_DARWIN_METAL_FALLBACK_DISABLED        =  1, /* TU_DARWIN_NATIVE_2D unset or 0 */
++   TU_DARWIN_METAL_FALLBACK_GPU_RESET       =  2, /* disabled after GPU reset until requalified */
++   TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_ABI =  3, /* version/flags/reserved mismatch */
++   TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_CAP =  4, /* format/tiling/blend/rect/count/shader/chip miss */
++   TU_DARWIN_METAL_FALLBACK_UNSYNCED_WAIT   =  5, /* uncommitted or cyclic cross-queue wait */
++   TU_DARWIN_METAL_FALLBACK_NO_BACKEND      =  6, /* Darwin arbiter backend not registered */
++   TU_DARWIN_METAL_ERROR_OOM                = -1,
++   TU_DARWIN_METAL_ERROR_DEVICE_LOST        = -2,
++};
++
++struct tu_darwin_metal_rect_f32 {
++   float x;
++   float y;
++   float width;
++   float height;
++};
++
++struct tu_darwin_metal_rect_u32 {
++   uint32_t x;
++   uint32_t y;
++   uint32_t width;
++   uint32_t height;
++};
++
++struct tu_darwin_metal_quad {
++   uint64_t src_image;                      /* +0  VkImage handle as u64 (0 if SOLID_COLOR) */
++   uint32_t blend_mode;                     /* +8  enum tu_darwin_metal_blend_mode */
++   uint32_t filter;                         /* +12 enum tu_darwin_metal_filter */
++   uint32_t flags;                          /* +16 TU_DARWIN_METAL_QUAD_FLAG_* */
++   uint32_t src_layer;                      /* +20 must be 0 in v1 */
++   struct tu_darwin_metal_rect_f32 src_rect;/* +24 unnormalized texel coordinates */
++   struct tu_darwin_metal_rect_f32 dst_rect;/* +40 destination pixel coordinates (viewport-relative if HAS_VIEWPORT) */
++   struct tu_darwin_metal_rect_u32 scissor; /* +56 used when QUAD_FLAG_HAS_SCISSOR */
++   float color[4];                          /* +72 RGBA color (solid fill or tint when HAS_COLOR) */
++};
++
++struct tu_darwin_metal_quad_batch {
++   uint32_t version;                        /* +0  must be TU_DARWIN_METAL_QUAD_BATCH_VERSION (1) */
++   uint32_t flags;                          /* +4  TU_DARWIN_METAL_BATCH_FLAG_* */
++   uint64_t dst_image;                      /* +8  VkImage handle as u64 (BGRA8 UNORM/SRGB) */
++   uint32_t dst_layer;                      /* +16 must be 0 in v1 */
++   uint32_t load_op;                        /* +20 enum tu_darwin_metal_load_op */
++   uint32_t store_op;                       /* +24 enum tu_darwin_metal_store_op */
++   uint32_t quad_count;                     /* +28 0..TU_DARWIN_METAL_MAX_QUADS_PER_BATCH */
++   float clear_color[4];                    /* +32 RGBA clear color when load_op == CLEAR */
++   struct tu_darwin_metal_rect_f32 viewport;/* +48 used when BATCH_FLAG_HAS_VIEWPORT */
++   struct tu_darwin_metal_rect_u32 scissor; /* +64 used when BATCH_FLAG_HAS_SCISSOR */
++   const struct tu_darwin_metal_quad *quads;/* +80 pointer to quad_count elements */
++   uint64_t dst_cpu_tag;                    /* +88 optional M4.8/M4.9 seed tag (0 = force maintenance) */
++   uint64_t reserved[2];                    /* +96 must be 0 */
++};
++
++struct tu_darwin_metal_sync_info {
++   uint32_t version;                        /* +0  must be TU_DARWIN_METAL_SYNC_INFO_VERSION (1) */
++   uint32_t wait_count;                     /* +4 */
++   uint32_t signal_count;                   /* +8 */
++   uint32_t reserved;                       /* +12 must be 0 */
++   const struct vk_sync_wait *waits;        /* +16 */
++   const struct vk_sync_signal *signals;    /* +24 */
++   uint32_t *out_fence;                     /* +32 optional */
++   uint64_t *out_ticket;                    /* +40 optional */
++};
++
++struct tu_darwin_metal_stats {
++   uint64_t native_submits;
++   uint64_t m2v_submits;
++   uint64_t fallback_disabled;
++   uint64_t fallback_gpu_reset;
++   uint64_t fallback_abi;
++   uint64_t fallback_cap;
++   uint64_t fallback_unsynced_wait;
++   uint64_t fallback_no_backend;
++   uint64_t ring_reclaims;
++   uint64_t ring_waits;
++   uint64_t reset_epoch;
++   uint32_t reset_disabled;
++   uint32_t last_fence;
++};
++
++TU_DARWIN_METAL_STATIC_ASSERT(sizeof(struct tu_darwin_metal_rect_f32) == 16, "rect_f32 size");
++TU_DARWIN_METAL_STATIC_ASSERT(sizeof(struct tu_darwin_metal_rect_u32) == 16, "rect_u32 size");
++TU_DARWIN_METAL_STATIC_ASSERT(sizeof(struct tu_darwin_metal_quad) == 88, "quad size");
++TU_DARWIN_METAL_STATIC_ASSERT(TU_DARWIN_METAL_ALIGNOF(struct tu_darwin_metal_quad) == 8, "quad align");
++TU_DARWIN_METAL_STATIC_ASSERT(offsetof(struct tu_darwin_metal_quad, src_image) == 0, "quad.src_image");
++TU_DARWIN_METAL_STATIC_ASSERT(offsetof(struct tu_darwin_metal_quad, src_rect) == 24, "quad.src_rect");
++TU_DARWIN_METAL_STATIC_ASSERT(offsetof(struct tu_darwin_metal_quad, dst_rect) == 40, "quad.dst_rect");
++TU_DARWIN_METAL_STATIC_ASSERT(offsetof(struct tu_darwin_metal_quad, scissor) == 56, "quad.scissor");
++TU_DARWIN_METAL_STATIC_ASSERT(offsetof(struct tu_darwin_metal_quad, color) == 72, "quad.color");
++
++TU_DARWIN_METAL_STATIC_ASSERT(sizeof(struct tu_darwin_metal_quad_batch) == 112, "quad_batch size");
++TU_DARWIN_METAL_STATIC_ASSERT(TU_DARWIN_METAL_ALIGNOF(struct tu_darwin_metal_quad_batch) == 8, "quad_batch align");
++TU_DARWIN_METAL_STATIC_ASSERT(offsetof(struct tu_darwin_metal_quad_batch, version) == 0, "batch.version");
++TU_DARWIN_METAL_STATIC_ASSERT(offsetof(struct tu_darwin_metal_quad_batch, dst_image) == 8, "batch.dst_image");
++TU_DARWIN_METAL_STATIC_ASSERT(offsetof(struct tu_darwin_metal_quad_batch, clear_color) == 32, "batch.clear_color");
++TU_DARWIN_METAL_STATIC_ASSERT(offsetof(struct tu_darwin_metal_quad_batch, viewport) == 48, "batch.viewport");
++TU_DARWIN_METAL_STATIC_ASSERT(offsetof(struct tu_darwin_metal_quad_batch, scissor) == 64, "batch.scissor");
++TU_DARWIN_METAL_STATIC_ASSERT(offsetof(struct tu_darwin_metal_quad_batch, quads) == 80, "batch.quads");
++TU_DARWIN_METAL_STATIC_ASSERT(offsetof(struct tu_darwin_metal_quad_batch, dst_cpu_tag) == 88, "batch.dst_cpu_tag");
++TU_DARWIN_METAL_STATIC_ASSERT(offsetof(struct tu_darwin_metal_quad_batch, reserved) == 96, "batch.reserved");
++
++TU_DARWIN_METAL_STATIC_ASSERT(sizeof(struct tu_darwin_metal_sync_info) == 48, "sync_info size");
++
++/* ============================================================================
++ * 3. Public C Entry Points (default visibility)
++ * ============================================================================ */
++
++__attribute__((visibility("default")))
++bool tu_darwin_metal_validate_pipeline_layout(const MetalPipelineLayout *layout,
++                                              uint64_t expected_translator_abi);
++
++/* Query whether native 2D execution is active and (when batch != NULL) whether
++ * the entire batch qualifies for native execution with zero side effects.
++ * When TU_DARWIN_NATIVE_2D is unset/0, always returns false (FALLBACK_DISABLED). */
++__attribute__((visibility("default")))
++bool tu_darwin_metal_native2d_supported(VkDevice device,
++                                        const struct tu_darwin_metal_quad_batch *batch,
++                                        int32_t *out_reason);
++
++/* Validate whole batch, emit self-contained A7XX SYSMEM PM4, and submit on
++ * `queue` through the per-kernel-queue submission arbiter.
++ * Returns TU_DARWIN_METAL_OK (0) on native submit, positive FALLBACK_* with
++ * zero PM4 emitted / zero side effects on capability miss, or negative ERROR_*. */
++__attribute__((visibility("default")))
++int32_t tu_darwin_metal_native2d_submit(VkQueue queue,
++                                        const struct tu_darwin_metal_quad_batch *batch,
++                                        const struct tu_darwin_metal_sync_info *sync_info);
++
++/* Explicitly re-qualify native 2D execution on `queue` after a GPU reset. */
++__attribute__((visibility("default")))
++bool tu_darwin_metal_requalify_after_reset(VkQueue queue,
++                                           uint64_t expected_reset_epoch);
++
++/* Snapshot counters and arbiter state for telemetry / hardware A/B. */
++__attribute__((visibility("default")))
++void tu_darwin_metal_get_stats(VkQueue queue,
++                               struct tu_darwin_metal_stats *out_stats);
++
++/* Internal lifecycle cleanup called from darwin_device_finish (hook.diff). */
++void tu_darwin_metal_device_finish(struct tu_device *dev);
++
++/* ============================================================================
++ * 4. Internal / Host-Testable A7XX PM4 Emission Surface
++ * ============================================================================
++ * Exposed so host unit tests can invoke the exact production A7XX PM4 emitter
++ * into an external tu_cs buffer for golden-dword and cffdec decode checks.
++ */
++
++struct ir3_shader_variant;
++
++struct tu_darwin_metal_resolved_dst {
++   uint64_t base_iova;
++   uint32_t pitch;
++   uint32_t layer_size;
++   uint64_t ubwc_iova;
++   uint32_t flag_buffer_pitch;
++   uint32_t rb_mrt_buf_info;
++   uint32_t width;
++   uint32_t height;
++   bool ubwc_enabled;
++   bool is_srgb;
++};
++
++struct tu_darwin_metal_resolved_src {
++   uint32_t tex_const[16]; /* FDL6_TEX_CONST_DWORDS */
++   uint64_t image_key;     /* identity for redundant-bind elision */
++};
++
++struct tu_darwin_metal_emit_ctx {
++   struct tu_device *device;
++   const struct ir3_shader_variant *vs_blit;
++   uint64_t vs_blit_iova;
++   const struct ir3_shader_variant *fs_blit;
++   uint64_t fs_blit_iova;
++   const struct ir3_shader_variant *fs_tint;
++   uint64_t fs_tint_iova;
++   const struct ir3_shader_variant *vs_clear;
++   uint64_t vs_clear_iova;
++   const struct ir3_shader_variant *fs_clear1;
++   uint64_t fs_clear1_iova;
++   uint64_t seqno_dummy_iova;
++   uint32_t ccu_color_offset;
++   uint32_t ccu_depth_offset;
++   bool has_gmem_fast_clear;
++   bool has_hw_bin_scaling;
++};
++
++/* Emits a complete, self-contained A7XX SYSMEM PM4 stream for `batch` into
++ * `cs` (and descriptors/constants into `desc_cs`). Returns TU_DARWIN_METAL_OK
++ * on success or negative error if buffers overflow. */
++int32_t tu_darwin_metal_emit_batch_pm4(struct tu_cs *cs,
++                                       struct tu_cs *desc_cs,
++                                       const struct tu_darwin_metal_emit_ctx *ctx,
++                                       const struct tu_darwin_metal_quad_batch *batch,
++                                       const struct tu_darwin_metal_resolved_dst *dst,
++                                       const struct tu_darwin_metal_resolved_src *srcs);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* TU_DARWIN_METAL_H */
+-- 
+2.50.1 (Apple Git-155)
+
