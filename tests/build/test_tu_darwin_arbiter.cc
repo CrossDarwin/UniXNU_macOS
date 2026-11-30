@@ -289,8 +289,10 @@ test_gpu_reset_and_requalify(void)
    CHECK(pthread_create(&th3, NULL, waiter_thread_fn, &w3) == 0);
    usleep(2000);
 
+   CHECK(tu_darwin_arbiter_epoch_matches(&arb, 0));
    /* GPU reset occurs while t1 is in flight! */
    tu_darwin_arbiter_notify_gpu_reset(&arb, 42);
+   CHECK(!tu_darwin_arbiter_epoch_matches(&arb, 0));
    CHECK(!tu_darwin_arbiter_is_native_allowed(&arb));
 
    /* Release t1 -> t2 MUST reject with ERR_GPU_RESET and NOT starve t3 (M2V)! */
@@ -314,7 +316,10 @@ test_gpu_reset_and_requalify(void)
    CHECK(tu_darwin_arbiter_is_native_allowed(&arb));
    CHECK(tu_darwin_arbiter_acquire(&arb, TU_DARWIN_ARBITER_PATH_NATIVE, &t4) ==
          TU_DARWIN_ARBITER_OK);
+   CHECK(!tu_darwin_arbiter_epoch_matches(&arb, 0));
+   CHECK(tu_darwin_arbiter_epoch_matches(&arb, 42));
    tu_darwin_arbiter_release(&arb, t4, 600);
+   CHECK(!tu_darwin_arbiter_epoch_matches(&arb, 42));
 
    tu_darwin_arbiter_fini(&arb);
    printf("PASS: test_gpu_reset_and_requalify\n");

@@ -1,3 +1,5 @@
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+index 7a1cf06..04cef73 100644
 --- a/src/freedreno/vulkan/tu_knl_darwin.cc
 +++ b/src/freedreno/vulkan/tu_knl_darwin.cc
 @@ -35,6 +35,8 @@
@@ -9,7 +11,26 @@
  
  /* 'NTNL': first word of a tunnelled call, as served by the driver (NativeAdrenoPublish.cpp). */
  #define DW_TUNNEL_MAGIC 0x4e544e4cu
-@@ -2240,6 +2242,130 @@
+@@ -2163,7 +2165,8 @@ tu_darwin_submit_ring_read(uint32_t from, struct tu_darwin_submit_rec *out, uint
+ static VkResult
+ darwin_submit_chunk(struct tu_queue *queue, const NativeAdrenoAbiSubmitBuffer *entries,
+                     unsigned count, const struct tu_darwin_queue_submit *submit,
+-                    bool chunk_split, uint32_t *fence, struct tu_darwin_submit_rec *rec)
++                    bool chunk_split, uint32_t *fence, struct tu_darwin_submit_rec *rec,
++                    struct tu_darwin_arbiter *arb, uint64_t reset_epoch)
+ {
+    struct tu_device *dev = queue->device;
+    const bool use_manifest =
+@@ -2216,6 +2219,8 @@ darwin_submit_chunk(struct tu_queue *queue, const NativeAdrenoAbiSubmitBuffer *e
+    for (;;) {
+       NativeAdrenoAbiSubmitReply reply = {};
+       const uint64_t began = tu_trace_clock_ns();
++      if (arb && !tu_darwin_arbiter_epoch_matches(arb, reset_epoch))
++         return VK_ERROR_DEVICE_LOST;
+       kern_return_t kr = use_manifest
+          ? dw_call(NativeAdrenoMethodSubmitManifest, &mreq, sizeof(mreq), &reply, sizeof(reply))
+          : dw_call(NativeAdrenoMethodSubmit, &mreq.base, sizeof(mreq.base), &reply, sizeof(reply));
+@@ -2240,6 +2245,146 @@ darwin_submit_chunk(struct tu_queue *queue, const NativeAdrenoAbiSubmitBuffer *e
     }
  }
  
@@ -21,6 +42,7 @@
 +                         uint32_t access_count,
 +                         bool manifest_complete,
 +                         uint64_t manifest_seq,
++                         uint64_t reset_epoch,
 +                         uint32_t *out_fence)
 +{
 +   if (!queue || !ibs || ib_count == 0 || ib_count > NativeAdrenoAbiMaxBuffers)
@@ -55,7 +77,10 @@
 +   struct tu_darwin_submit_rec rec = {};
 +   rec.ns = tu_trace_clock_ns();
 +   uint32_t fence = 0;
-+   VkResult res = darwin_submit_chunk(queue, entries, ib_count, &submit, false, &fence, &rec);
++   struct tu_darwin_arbiter *arb = tu_darwin_arbiter_for_queue(queue);
++   if (!arb)
++      return VK_ERROR_INITIALIZATION_FAILED;
++   VkResult res = darwin_submit_chunk(queue, entries, ib_count, &submit, false, &fence, &rec, arb, reset_epoch);
 +   if (res != VK_SUCCESS)
 +      return (int32_t)res;
 +
@@ -90,25 +115,36 @@
 +}
 +
 +static bool
-+darwin_arbiter_check_waits_committed(struct tu_device *dev,
++darwin_arbiter_check_waits_complete(struct tu_device *dev,
 +                                     const struct vk_sync_wait *waits,
 +                                     uint32_t wait_count)
 +{
 +   pthread_mutex_lock(&dev->submit_mutex);
 +   bool ok = true;
 +   for (uint32_t i = 0; i < wait_count; ++i) {
-+      if (!waits[i].sync) {
++      if (!waits[i].sync || waits[i].sync->type != &vk_darwin_sync_type || waits[i].wait_value) {
 +         ok = false;
 +         break;
 +      }
 +      struct vk_darwin_sync *s = container_of(waits[i].sync, struct vk_darwin_sync, vk);
-+      if (s->state == DARWIN_SYNC_UNSIGNALED) {
++      if (s->state != DARWIN_SYNC_SIGNALED) {
 +         ok = false;
 +         break;
 +      }
 +   }
 +   pthread_mutex_unlock(&dev->submit_mutex);
 +   return ok;
++}
++
++static bool
++darwin_arbiter_can_publish_signals(const struct vk_sync_signal *signals, uint32_t count)
++{
++   for (uint32_t i = 0; i < count; ++i) {
++      if (!signals[i].sync || signals[i].sync->type != &vk_darwin_sync_type ||
++          signals[i].signal_value != 0)
++         return false;
++   }
++   return true;
 +}
 +
 +static void
@@ -133,56 +169,76 @@
 +   .submit_ib = darwin_arbiter_submit_ib,
 +   .query_retired_fence = darwin_arbiter_query_retired_fence,
 +   .wait_fence = darwin_arbiter_wait_fence,
-+   .check_waits_committed = darwin_arbiter_check_waits_committed,
++   .check_waits_complete = darwin_arbiter_check_waits_complete,
++   .can_publish_signals = darwin_arbiter_can_publish_signals,
 +   .publish_signals = darwin_arbiter_publish_signals,
 +};
 +
  static VkResult
  darwin_queue_submit(struct tu_queue *queue, void *_submit,
                      struct vk_sync_wait *waits, uint32_t wait_count,
-@@ -2264,6 +2390,12 @@
+@@ -2264,6 +2409,25 @@ darwin_queue_submit(struct tu_queue *queue, void *_submit,
     }
     rec.sync_wait_us = (uint32_t)((tu_trace_clock_ns() - rec.ns) / 1000);
  
 +   /* Release dev->submit_mutex before acquiring the per-kernel-queue arbiter ticket
 +    * so neither submit_mutex nor arbiter->lock is held across blocking waits or Method 19. */
-+   pthread_mutex_unlock(&dev->submit_mutex);
++   struct tu_darwin_arbiter *arb = NULL;
 +   uint64_t arbiter_ticket = 0;
-+   (void)tu_darwin_arbiter_queue_acquire(queue, TU_DARWIN_ARBITER_PATH_M2V, &arbiter_ticket);
++   struct tu_darwin_arbiter_stats before = {};
++   if (tu_darwin_arbiter_env_enabled()) {
++      arb = tu_darwin_arbiter_for_queue(queue);
++      if (!arb)
++         return VK_ERROR_OUT_OF_HOST_MEMORY;
++      tu_darwin_arbiter_get_stats(arb, &before);
++      if (tu_darwin_arbiter_reserve(arb, TU_DARWIN_ARBITER_PATH_M2V, &arbiter_ticket) != TU_DARWIN_ARBITER_OK || !arbiter_ticket)
++         return VK_ERROR_DEVICE_LOST;
++      pthread_mutex_unlock(&dev->submit_mutex);
++      if (tu_darwin_arbiter_wait_turn(arb, arbiter_ticket, TU_DARWIN_ARBITER_PATH_M2V, UINT64_MAX) != TU_DARWIN_ARBITER_OK) {
++         pthread_mutex_lock(&dev->submit_mutex);
++         return VK_ERROR_DEVICE_LOST;
++      }
++   }
 +
     uint32_t fence = 0;
     const unsigned total = util_dynarray_num_elements(&submit->commands, NativeAdrenoAbiSubmitBuffer);
     if (total) {
-@@ -2299,8 +2431,11 @@
+@@ -2298,9 +2462,14 @@ darwin_queue_submit(struct tu_queue *queue, void *_submit,
+             }
           }
           uint32_t chunk_fence = 0;
-          VkResult result = darwin_submit_chunk(queue, all + at, count, submit, total > NativeAdrenoAbiMaxBuffers, &chunk_fence, &rec);
+-         VkResult result = darwin_submit_chunk(queue, all + at, count, submit, total > NativeAdrenoAbiMaxBuffers, &chunk_fence, &rec);
 -         if (result != VK_SUCCESS)
++         VkResult result = darwin_submit_chunk(queue, all + at, count, submit, total > NativeAdrenoAbiMaxBuffers, &chunk_fence, &rec, arb, before.reset_epoch);
 +         if (result != VK_SUCCESS) {
-+            tu_darwin_arbiter_queue_cancel(queue, arbiter_ticket, TU_DARWIN_ARBITER_CANCEL_SUBMIT_ERR);
-+            pthread_mutex_lock(&dev->submit_mutex);
++            if (arb) {
++               tu_darwin_arbiter_cancel(arb, arbiter_ticket, TU_DARWIN_ARBITER_CANCEL_SUBMIT_ERR);
++               pthread_mutex_lock(&dev->submit_mutex);
++            }
              return result;
 +         }
           rec.chunks++;
           pthread_mutex_lock(&dw.lock);
           darwin_note_fence(chunk_fence);
-@@ -2324,6 +2459,7 @@
+@@ -2324,6 +2493,8 @@ darwin_queue_submit(struct tu_queue *queue, void *_submit,
        darwin_submit_ring[seq % 512] = rec;
     }
  
-+   pthread_mutex_lock(&dev->submit_mutex);
++   if (arb)
++      pthread_mutex_lock(&dev->submit_mutex);
     for (uint32_t i = 0; i < signal_count; i++) {
        struct vk_darwin_sync *s = container_of(signals[i].sync, struct vk_darwin_sync, vk);
        tu_frame_event(43,(uintptr_t)submit,1,(uintptr_t)s,s->state,fence,signals[i].signal_value);
-@@ -2333,6 +2469,7 @@
+@@ -2333,6 +2504,8 @@ darwin_queue_submit(struct tu_queue *queue, void *_submit,
     if (dev->darwin_retire)
        ((struct darwin_retire_state *)dev->darwin_retire)->timeline_seq++;
     pthread_cond_broadcast(&dev->timeline_cond);
-+   tu_darwin_arbiter_queue_release(queue, arbiter_ticket, fence);
++   if (arb)
++      tu_darwin_arbiter_release(arb, arbiter_ticket, fence);
  
     if (u_trace_submission_data)
        u_trace_submission_data->gpu_ts_offset = 0;
-@@ -2386,12 +2523,15 @@
+@@ -2386,12 +2559,15 @@ darwin_device_init(struct tu_device *dev)
           __atomic_store_n(&dw.status_epoch_valid, 1u, __ATOMIC_RELEASE);
        }
     }
@@ -198,7 +254,7 @@
     struct darwin_retire_state *retire = (struct darwin_retire_state *)dev->darwin_retire;
     if (retire) {
        /* Clear darwin_stats_state under darwin_stats_lock BEFORE closing connection or destroying locks
-@@ -2489,6 +2629,10 @@
+@@ -2489,6 +2665,10 @@ darwin_device_check_status(struct tu_device *device)
         */
        p_atomic_add(&darwin_restarts, (uint32_t)(reply.faults - device->fault_count));
        device->fault_count = reply.faults;

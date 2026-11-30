@@ -144,7 +144,7 @@ mock_lookup_bo_cpu(uint64_t iova, uint64_t *out_size)
 struct mock_backend_state {
    uint32_t next_fence = 10;
    uint32_t retired_fence = 0;
-   bool waits_committed = true;
+   bool waits_complete = true;
    uint32_t submit_calls = 0;
    uint32_t signal_calls = 0;
    uint32_t last_signal_fence = 0;
@@ -168,6 +168,7 @@ mock_submit_ib(struct tu_queue *queue,
                uint32_t access_count,
                bool manifest_complete,
                uint64_t manifest_seq,
+               uint64_t /*reset_epoch*/,
                uint32_t *out_fence)
 {
    (void)queue;
@@ -215,12 +216,22 @@ mock_wait_fence(struct tu_device *dev, uint32_t fence, uint64_t timeout_ns)
 }
 
 static bool
-mock_check_waits_committed(struct tu_device *dev,
+mock_check_waits_complete(struct tu_device *dev,
                            const struct vk_sync_wait *waits,
                            uint32_t wait_count)
 {
    (void)dev; (void)waits; (void)wait_count;
-   return g_be.waits_committed;
+   return g_be.waits_complete;
+}
+
+static bool
+mock_can_publish_signals(const struct vk_sync_signal *signals, uint32_t count)
+{
+   for (uint32_t i = 0; i < count; ++i) {
+      if (!signals[i].sync || signals[i].signal_value)
+         return false;
+   }
+   return true;
 }
 
 static void
@@ -238,7 +249,8 @@ static const struct tu_darwin_arbiter_backend_ops g_mock_backend = {
    .submit_ib = mock_submit_ib,
    .query_retired_fence = mock_query_retired_fence,
    .wait_fence = mock_wait_fence,
-   .check_waits_committed = mock_check_waits_committed,
+   .check_waits_complete = mock_check_waits_complete,
+   .can_publish_signals = mock_can_publish_signals,
    .publish_signals = mock_publish_signals,
 };
 
@@ -678,7 +690,7 @@ main(int argc, char **argv)
    CHECK(tu_darwin_metal_native2d_submit(vk_q, &bad_batch, NULL) ==
          TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_CAP);
 
-   /* Uncommitted wait -> FALLBACK_UNSYNCED_WAIT */
+   /* Incomplete producer wait -> FALLBACK_UNSYNCED_WAIT */
    struct vk_sync dummy_sync_a = {}, dummy_sync_b = {};
    struct vk_sync_wait w_entry = { .sync = &dummy_sync_a };
    struct vk_sync_signal s_entry = { .sync = &dummy_sync_b };
@@ -689,10 +701,18 @@ main(int argc, char **argv)
    sync_info.waits = &w_entry;
    sync_info.signals = &s_entry;
 
-   g_be.waits_committed = false;
+   const uint32_t submits_before_bad_signal = g_be.submit_calls;
+   sync_info.wait_count = 0;
+   s_entry.signal_value = 1;
+   CHECK(tu_darwin_metal_native2d_submit(vk_q, &batch, &sync_info) ==
+         TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_ABI);
+   CHECK(g_be.submit_calls == submits_before_bad_signal);
+   s_entry.signal_value = 0;
+   sync_info.wait_count = 1;
+   g_be.waits_complete = false;
    CHECK(tu_darwin_metal_native2d_submit(vk_q, &batch, &sync_info) ==
          TU_DARWIN_METAL_FALLBACK_UNSYNCED_WAIT);
-   g_be.waits_committed = true;
+   g_be.waits_complete = true;
 
    /* Cyclic wait (same sync in waits and signals) -> FALLBACK_UNSYNCED_WAIT */
    struct vk_sync_signal cyclic_sig = { .sync = &dummy_sync_a };

@@ -1,16 +1,16 @@
-From ca4452fa013fb1ffe382e0db815b4c45b7adb8d6 Mon Sep 17 00:00:00 2001
+From 6675f958e1a69044e2a9cbcf1084ae77596fe40b Mon Sep 17 00:00:00 2001
 From: Jelly10086 <Oo40469600@outlook.com>
-Date: Tue, 1 Dec 2026 04:46:34 +0800
+Date: Tue, 1 Dec 2026 07:15:56 +0900
 Subject: [PATCH] turnip/darwin: add native 2D BGRA8 executor and per-queue
  submission arbiter (N4.1)
 
 ---
  src/freedreno/vulkan/meson.build          |    2 +-
- src/freedreno/vulkan/tu_darwin_arbiter.cc |  663 ++++++++
- src/freedreno/vulkan/tu_darwin_arbiter.h  |  255 +++
- src/freedreno/vulkan/tu_darwin_metal.cc   | 1805 +++++++++++++++++++++
+ src/freedreno/vulkan/tu_darwin_arbiter.cc |  673 ++++++++
+ src/freedreno/vulkan/tu_darwin_arbiter.h  |  258 +++
+ src/freedreno/vulkan/tu_darwin_metal.cc   | 1813 +++++++++++++++++++++
  src/freedreno/vulkan/tu_darwin_metal.h    |  395 +++++
- 5 files changed, 3119 insertions(+), 1 deletion(-)
+ 5 files changed, 3140 insertions(+), 1 deletion(-)
  create mode 100644 src/freedreno/vulkan/tu_darwin_arbiter.cc
  create mode 100644 src/freedreno/vulkan/tu_darwin_arbiter.h
  create mode 100644 src/freedreno/vulkan/tu_darwin_metal.cc
@@ -31,10 +31,10 @@ index b544a9f..b2d274f 100644
      tu_flags += '-DTU_BUILTIN_PACK_HEADER="' + get_option('tu-builtin-pack-header') + '"'
 diff --git a/src/freedreno/vulkan/tu_darwin_arbiter.cc b/src/freedreno/vulkan/tu_darwin_arbiter.cc
 new file mode 100644
-index 0000000..a96eaea
+index 0000000..fb07c7b
 --- /dev/null
 +++ b/src/freedreno/vulkan/tu_darwin_arbiter.cc
-@@ -0,0 +1,663 @@
+@@ -0,0 +1,673 @@
 +/*
 + * Copyright © 2026 UniXNU Project
 + * SPDX-License-Identifier: MIT
@@ -409,6 +409,16 @@ index 0000000..a96eaea
 +   return allowed;
 +}
 +
++bool
++tu_darwin_arbiter_epoch_matches(struct tu_darwin_arbiter *arb, uint64_t expected)
++{
++   pthread_mutex_lock(&arb->lock);
++   bool matches = arb->reset_epoch == expected && arb->in_flight_ticket != 0 &&
++                  (arb->active_path != TU_DARWIN_ARBITER_PATH_NATIVE || !arb->reset_disabled);
++   pthread_mutex_unlock(&arb->lock);
++   return matches;
++}
++
 +void
 +tu_darwin_arbiter_get_stats(struct tu_darwin_arbiter *arb,
 +                            struct tu_darwin_arbiter_stats *out)
@@ -700,10 +710,10 @@ index 0000000..a96eaea
 +}
 diff --git a/src/freedreno/vulkan/tu_darwin_arbiter.h b/src/freedreno/vulkan/tu_darwin_arbiter.h
 new file mode 100644
-index 0000000..4e0f80c
+index 0000000..59d7b51
 --- /dev/null
 +++ b/src/freedreno/vulkan/tu_darwin_arbiter.h
-@@ -0,0 +1,255 @@
+@@ -0,0 +1,258 @@
 +/*
 + * Copyright © 2026 UniXNU Project
 + * SPDX-License-Identifier: MIT
@@ -782,6 +792,7 @@ index 0000000..4e0f80c
 +                        uint32_t access_count,
 +                        bool manifest_complete,
 +                        uint64_t manifest_seq,
++                        uint64_t reset_epoch,
 +                        uint32_t *out_fence);
 +
 +   /* Non-blocking query of the latest GPU-retired fence (shared status page). */
@@ -790,11 +801,12 @@ index 0000000..4e0f80c
 +   /* Blocking wait for a kernel fence (called WITHOUT arbiter->lock held). */
 +   int32_t (*wait_fence)(struct tu_device *dev, uint32_t fence, uint64_t timeout_ns);
 +
-+   /* Non-blocking check whether all vk_sync waits are already committed/signaled.
-+    * Returns false (fail-closed) if any wait is uncommitted (DARWIN_SYNC_UNSIGNALED). */
-+   bool (*check_waits_committed)(struct tu_device *dev,
++   /* Only accept dependencies known to have completed on every producer queue. */
++   bool (*check_waits_complete)(struct tu_device *dev,
 +                                 const struct vk_sync_wait *waits,
 +                                 uint32_t wait_count);
++
++   bool (*can_publish_signals)(const struct vk_sync_signal *signals, uint32_t count);
 +
 +   /* Publish kernel fence to vk_sync signals and broadcast timeline_cond under submit_mutex. */
 +   void (*publish_signals)(struct tu_device *dev,
@@ -923,6 +935,7 @@ index 0000000..4e0f80c
 +
 +/* Query whether native path is currently allowed (env enabled && !reset_disabled). */
 +bool tu_darwin_arbiter_is_native_allowed(struct tu_darwin_arbiter *arb);
++bool tu_darwin_arbiter_epoch_matches(struct tu_darwin_arbiter *arb, uint64_t expected);
 +
 +void tu_darwin_arbiter_get_stats(struct tu_darwin_arbiter *arb,
 +                                 struct tu_darwin_arbiter_stats *out);
@@ -961,10 +974,10 @@ index 0000000..4e0f80c
 +#endif /* TU_DARWIN_ARBITER_H */
 diff --git a/src/freedreno/vulkan/tu_darwin_metal.cc b/src/freedreno/vulkan/tu_darwin_metal.cc
 new file mode 100644
-index 0000000..722e50d
+index 0000000..c855fb0
 --- /dev/null
 +++ b/src/freedreno/vulkan/tu_darwin_metal.cc
-@@ -0,0 +1,1805 @@
+@@ -0,0 +1,1813 @@
 +/*
 + * Copyright © 2026 UniXNU Project
 + * SPDX-License-Identifier: MIT
@@ -2506,7 +2519,9 @@ index 0000000..722e50d
 +      return TU_DARWIN_METAL_FALLBACK_NO_BACKEND;
 +   }
 +
-+   if (!tu_darwin_arbiter_is_native_allowed(arb)) {
++   struct tu_darwin_arbiter_stats before = {};
++   tu_darwin_arbiter_get_stats(arb, &before);
++   if (before.reset_disabled) {
 +      native2d_note_fallback(ctx, TU_DARWIN_METAL_FALLBACK_GPU_RESET);
 +      return TU_DARWIN_METAL_FALLBACK_GPU_RESET;
 +   }
@@ -2527,13 +2542,19 @@ index 0000000..722e50d
 +         native2d_note_fallback(ctx, TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_ABI);
 +         return TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_ABI;
 +      }
++      if (sync_info->signal_count &&
++          (!backend->publish_signals || !backend->can_publish_signals ||
++           !backend->can_publish_signals(sync_info->signals, sync_info->signal_count))) {
++         native2d_note_fallback(ctx, TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_ABI);
++         return TU_DARWIN_METAL_FALLBACK_UNSUPPORTED_ABI;
++      }
 +      if (native2d_sync_has_cycle(sync_info)) {
 +         native2d_note_fallback(ctx, TU_DARWIN_METAL_FALLBACK_UNSYNCED_WAIT);
 +         return TU_DARWIN_METAL_FALLBACK_UNSYNCED_WAIT;
 +      }
 +      if (sync_info->wait_count > 0u) {
-+         if (!backend->check_waits_committed ||
-+             !backend->check_waits_committed(dev, sync_info->waits,
++         if (!backend->check_waits_complete ||
++             !backend->check_waits_complete(dev, sync_info->waits,
 +                                             sync_info->wait_count)) {
 +            native2d_note_fallback(ctx, TU_DARWIN_METAL_FALLBACK_UNSYNCED_WAIT);
 +            return TU_DARWIN_METAL_FALLBACK_UNSYNCED_WAIT;
@@ -2678,7 +2699,7 @@ index 0000000..722e50d
 +   /* ---- Phase 4: Linearized Arbiter Ticket -> Method 19 -> Signal Publish ---- */
 +   uint64_t ticket = 0u;
 +   const int arb_rc = tu_darwin_arbiter_acquire(arb, TU_DARWIN_ARBITER_PATH_NATIVE, &ticket);
-+   if (arb_rc != TU_DARWIN_ARBITER_OK) {
++   if (arb_rc != TU_DARWIN_ARBITER_OK || !ticket) {
 +      native2d_release_unused_slot(ctx, slot_idx);
 +      const int32_t fb = (arb_rc == TU_DARWIN_ARBITER_ERR_GPU_RESET)
 +         ? TU_DARWIN_METAL_FALLBACK_GPU_RESET
@@ -2694,7 +2715,7 @@ index 0000000..722e50d
 +   uint32_t fence = 0u;
 +   const int32_t submit_rc = backend->submit_ib(queue, &ib, 1u, accesses,
 +                                                access_count, manifest_complete,
-+                                                seq, &fence);
++                                                seq, before.reset_epoch, &fence);
 +   if (submit_rc != 0) {
 +      tu_darwin_arbiter_cancel(arb, ticket, TU_DARWIN_ARBITER_CANCEL_SUBMIT_ERR);
 +      native2d_release_unused_slot(ctx, slot_idx);
@@ -3171,6 +3192,3 @@ index 0000000..a305a75
 +#endif
 +
 +#endif /* TU_DARWIN_METAL_H */
--- 
-2.50.1 (Apple Git-155)
-
