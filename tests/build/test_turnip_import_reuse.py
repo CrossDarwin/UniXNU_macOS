@@ -16,6 +16,7 @@
      - Eviction priority: Turnip BO cache flushed BEFORE import cache on OOM/IOVA exhaustion.
 """
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -107,6 +108,9 @@ struct darwin_retire_state {
    unsigned import_cache_count, import_cache_capacity;
    uint64_t import_cache_bytes, import_cache_stamp, import_cache_cleaned_s;
    uint64_t import_gpu_epoch;
+   uint32_t import_restarts, import_recovery, import_fault, import_suspends;
+   uint32_t import_submitted, import_global_retired;
+   bool import_status_valid;
    uint32_t import_pressure_seen;
    uint32_t import_pid;
    struct darwin_import_cache_stats import_stats;
@@ -123,6 +127,8 @@ static uint32_t mock_recovery_epoch = 1;
 static uint32_t mock_fault_epoch = 0;
 static uint32_t mock_suspends = 0;
 static bool mock_poisoned = false;
+static bool mock_status_readable = true;
+static uint32_t mock_restarts = 0;
 static uint32_t mock_pid = 4242;
 static uint64_t mock_next_handle = 100;
 static uint64_t mock_next_iova = 0x10000000ULL;
@@ -193,14 +199,6 @@ static bool import_key_equal(const struct tu_darwin_import_key *a, const struct 
           a->width == b->width && a->height == b->height && a->tiling_modifier == b->tiling_modifier &&
           a->compression == b->compression && a->owner_pid == b->owner_pid && a->asid_or_device == b->asid_or_device &&
           a->reserved == b->reserved && a->aba_epoch == b->aba_epoch;
-}
-
-static uint64_t current_gpu_epoch(void) {
-   if (mock_poisoned) return 0;
-   uint64_t e = 1u ^ (((uint64_t)mock_recovery_epoch << 32) | ((uint64_t)(mock_fault_epoch & 0xFFFFu) << 16) |
-                      (uint64_t)(mock_suspends & 0xFFFFu));
-   e ^= ((uint64_t)mock_pid << 1);
-   return e ? e : 1u;
 }
 
 static void lock_retire(struct darwin_retire_state *r) {
@@ -291,21 +289,40 @@ static bool flush_imports(struct darwin_retire_state *r, bool reset_or_pressure)
    return any;
 }
 
+/* Exercise the functions shipped in the Mesa patch with mocked status and allocation. */
+struct tu_device;
+typedef struct {
+   uint32_t flags, recovery_epoch, fault_epoch, suspends, submitted, global_retired;
+} NativeAdrenoSharedStatus;
+
+static bool dw_read_shared_status(NativeAdrenoSharedStatus *status) {
+   *status = (NativeAdrenoSharedStatus){mock_poisoned, mock_recovery_epoch, mock_fault_epoch,
+                                       mock_suspends, mock_last_fence, mock_completed_fence};
+   return mock_status_readable;
+}
+
+static bool fail_alloc;
+static void *test_calloc(size_t n, size_t size) {
+   return fail_alloc ? NULL : calloc(n, size);
+}
+
+#define p_atomic_read(ptr) (*(ptr))
+#define NativeAdrenoStatusPoisoned 1u
+#define darwin_memory_pressure mock_pressure
+#define darwin_restarts mock_restarts
+#define darwin_import_reuse_enabled import_reuse_enabled
+#define darwin_import_cache_flush_locked(dev, retire, reset) ((void)(dev), flush_imports(retire, reset))
+#define getpid() mock_pid
+#define darwin_import_key_equal import_key_equal
+#define MAX2(a,b) ((a) > (b) ? (a) : (b))
+#define MIN2(a,b) ((a) < (b) ? (a) : (b))
+#define calloc test_calloc
+@PRODUCTION_FUNCTIONS@
+#undef calloc
+#undef getpid
+
 static bool check_invalidation(struct darwin_retire_state *r, uint64_t *out_epoch) {
-   uint64_t ep = current_gpu_epoch();
-   if (out_epoch) *out_epoch = ep;
-   bool en = import_reuse_enabled();
-   bool pr = mock_pressure != r->import_pressure_seen;
-   bool ec = (ep == 0) || (r->import_gpu_epoch != 0 && ep != r->import_gpu_epoch);
-   bool pc = r->import_pid != 0 && mock_pid != r->import_pid;
-   if (pr) r->import_pressure_seen = mock_pressure;
-   if (ep) r->import_gpu_epoch = ep;
-   r->import_pid = mock_pid;
-   if (!en || pr || ec || pc) {
-      if (r->import_cache_count > 0) flush_imports(r, pr || ec);
-      return true;
-   }
-   return false;
+   return darwin_import_check_invalidation_locked(NULL, r, out_epoch);
 }
 
 static void enforce_import_caps(struct darwin_retire_state *r) {
@@ -332,26 +349,19 @@ static uint64_t import_acquire(struct darwin_retire_state *r, const struct tu_da
    if (use_key) {
       bool inv = check_invalidation(r, &ep);
       if (!inv && ep != 0) {
-         for (unsigned i = 0; i < r->import_cache_count; ++i) {
-            if (r->import_cache[i].gpu_epoch == ep && import_key_equal(&r->import_cache[i].key, k)) {
-               struct darwin_cached_import hit = r->import_cache[i];
-               r->import_cache_bytes -= hit.size;
-               r->import_cache[i] = r->import_cache[--r->import_cache_count];
-               r->import_stats.hits++;
-               if (r->live_import_count == r->live_import_capacity) {
-                  unsigned cap = r->live_import_capacity ? r->live_import_capacity * 2 : 16;
-                  r->live_imports = (struct darwin_live_import *)realloc(r->live_imports, cap * sizeof(*r->live_imports));
-                  r->live_import_capacity = cap;
-               }
-               r->live_imports[r->live_import_count++] = (struct darwin_live_import){
-                  hit.handle, hit.iova, hit.size, hit.backing_ctx, hit.gpu_epoch, hit.backing_release, hit.key
-               };
-               handle = hit.handle; iova = hit.iova; reused = true;
-               break;
+         struct darwin_cached_import hit;
+         if (darwin_import_cache_get_locked(r, k, ep, &hit)) {
+            if (r->live_import_count == r->live_import_capacity) {
+               unsigned cap = r->live_import_capacity ? r->live_import_capacity * 2 : 16;
+               r->live_imports = (struct darwin_live_import *)realloc(r->live_imports, cap * sizeof(*r->live_imports));
+               r->live_import_capacity = cap;
             }
+            r->live_imports[r->live_import_count++] = (struct darwin_live_import){
+               hit.handle, hit.iova, hit.size, hit.backing_ctx, hit.gpu_epoch, hit.backing_release, hit.key
+            };
+            handle = hit.handle; iova = hit.iova; reused = true;
          }
          if (!reused) {
-            r->import_stats.misses++;
             for (unsigned i = r->import_cache_count; i-- > 0;) {
                const struct tu_darwin_import_key *ck = &r->import_cache[i].key;
                if (ck->object_id == k->object_id && ck->plane == k->plane &&
@@ -463,7 +473,7 @@ int main(void) {
    struct darwin_retire_state *r = (struct darwin_retire_state *)calloc(1, sizeof(*r));
    pthread_mutex_init(&r->lock, NULL);
    r->import_pid = mock_pid;
-   r->import_gpu_epoch = current_gpu_epoch();
+
 
    /* 1. Default OFF (env unset): never caches, every import hits kernel. */
    unsetenv("TU_DARWIN_IMPORT_REUSE");
@@ -485,8 +495,15 @@ int main(void) {
    mock_last_fence = 10;
    import_release(r, ha, iova_a, k0.length);
    assert(r->import_cache_count == 1 && r->import_cache_bytes == (4ULL << 20) && backing_refcounts[2] == 1);
+   /* Pending on another ring: keep the candidate parked, including its backing. */
+   uint64_t iova_busy;
+   uint64_t busy = import_acquire(r, &k0, k0.length, 20, mock_retain, mock_release, &iova_busy);
+   assert(busy != ha && iova_busy != iova_a && r->import_stats.hits == 0);
+   assert(r->import_cache_count == 1 && backing_refcounts[2] == 1);
+   mock_completed_fence = 10;
    uint64_t hb = import_acquire(r, &k0, k0.length, 2, mock_retain, mock_release, &iova_b);
    assert(hb == ha && iova_b == iova_a && r->import_stats.hits == 1 && backing_refcounts[2] == 1);
+   mock_last_fence = 11;
    import_release(r, hb, iova_b, k0.length);
 
    /* 3. Forbidden keys rejected (IOSurface ID alone / backing_gen==0, VA-only / object_id==0,
@@ -524,13 +541,13 @@ int main(void) {
     *    keeps it pending while fence 10 is in-flight, and releases backing strictly AFTER fence 10 retires! */
    struct tu_darwin_import_key k_newgen = k0;
    k_newgen.backing_gen = 1002;
-   mock_completed_fence = 5; /* fence 10 NOT completed yet */
+   /* The second use is waiting on fence 11. */
    uint64_t iova_ng = 0;
    uint64_t h_ng = import_acquire(r, &k_newgen, k_newgen.length, 3, mock_retain, mock_release, &iova_ng);
    assert(h_ng != ha);
    assert(r->count == 1); /* old ha waiting on fence 10 */
    assert(backing_refcounts[2] == 1); /* NOT released yet while fence 10 pending! */
-   mock_completed_fence = 10; /* fence 10 completes */
+   mock_completed_fence = 11; /* second use retires */
    lock_retire(r); reap_locked(r);
    struct darwin_backing_ref *batch = NULL; unsigned bn = 0;
    backing_take(r, &batch, &bn);
@@ -566,6 +583,48 @@ int main(void) {
    unlock_retire(r);
    backing_run(batch, bn);
    assert(r->import_cache_count == 0 && backing_refcounts[4] == 0);
+
+   import_release(r, busy, iova_busy, k0.length);
+   assert(backing_refcounts[20] == 0); /* a live lease from the previous generation cannot re-park */
+
+   uint64_t before_epoch, after_epoch;
+   check_invalidation(r, &before_epoch);
+   mock_fault_epoch += 65536;
+   check_invalidation(r, &after_epoch);
+   assert(after_epoch != before_epoch && after_epoch);
+   before_epoch = after_epoch;
+   mock_suspends += 65536;
+   check_invalidation(r, &after_epoch);
+   assert(after_epoch != before_epoch);
+   before_epoch = after_epoch;
+   mock_restarts++;
+   check_invalidation(r, &after_epoch);
+   assert(after_epoch != before_epoch);
+   before_epoch = after_epoch;
+   mock_status_readable = false;
+   assert(check_invalidation(r, &after_epoch) && after_epoch == 0);
+   mock_status_readable = true;
+   check_invalidation(r, &after_epoch);
+   assert(after_epoch && after_epoch != before_epoch);
+   mock_poisoned = true;
+   assert(check_invalidation(r, &after_epoch) && after_epoch == 0);
+   mock_poisoned = false;
+
+   /* Queue growth may fail while the remaining capacity is promised to imports. */
+   struct darwin_retire_state lowmem = {0};
+   assert(darwin_retire_reserve_locked(&lowmem));
+   lowmem.count = lowmem.capacity - 2;
+   lowmem.live_import_count = 1;
+   lowmem.import_cache_count = 1;
+   fail_alloc = true;
+   assert(!darwin_retire_reserve_locked(&lowmem));
+   lowmem.import_cache_count--;
+   assert(darwin_retire_reserve_locked(&lowmem));
+   lowmem.count++;
+   lowmem.live_import_count--;
+   assert(darwin_retire_reserve_locked(&lowmem));
+   fail_alloc = false;
+   free(lowmem.entries);
 
    /* 8. Hard caps: 64 MiB hard ceiling clamp, max-BO-size exclusion (>=16M scanout never cached),
     *    byte cap + entry count cap + LRU eviction order! */
@@ -630,7 +689,15 @@ class TurnipImportReuseTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             src = Path(td) / 'test_import_reuse.c'
             exe = Path(td) / 'test_import_reuse'
-            src.write_text(C_HARNESS)
+            patch = Path(__file__).resolve().parents[2] / 'patches/mesa/turnip-n3-import-reuse-and-cache-caps.patch'
+            source = '\n'.join(line[1:] for line in patch.read_text().splitlines() if line.startswith(('+', ' ')))
+            names = ('darwin_import_check_invalidation_locked', 'darwin_import_cache_get_locked', 'darwin_retire_reserve_locked')
+            functions = []
+            for name in names:
+                match = re.search(rf'^static bool\n{name}\(.*?^}}$', source, re.M | re.S)
+                self.assertIsNotNone(match, name)
+                functions.append(match.group())
+            src.write_text(C_HARNESS.replace('@PRODUCTION_FUNCTIONS@', '\n'.join(functions)))
             subprocess.run([
                 '/usr/bin/clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
                 '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
