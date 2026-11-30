@@ -177,3 +177,6 @@ Genshin兼容修复包含未提交FIFO预留清理、压缩采样资产用途及
 共用D32S8存储在上游草稿中默认关闭，通过m2v-ds-shared=1或值型标记显式启用。首次配对、公开视图、跨提交、换搭档回退与普通组合附件的逐像素对照保留。
 
 原生分离DS私有接口保持opt-in；草稿包含Turnip原型补丁和入口契约测试。该补丁尚需在上游Mesa补丁基线上重放并重新资格，故未加入默认compiler patch列表。无私有接口时运行时保留兼容回退。普通设备创建不自动运行GPU自检。
+## Compositor worker scheduling
+
+The render server installs user-interactive QoS before each runtime worker is ready. Once the encoder adopts CoreAnimation's Mach scheduling policy, it transfers that policy to the four runtime workers. Thread rights are bounded and failed applications are retried. The Darwin fence watcher inherits its requesting thread's QoS and relative priority. Ordinary clients, compiler threads and cache helpers keep their scheduling behavior. The additive `nmb_device_open_with_worker_start` accepts a process-lifetime, thread-safe callback; the original open function remains available.

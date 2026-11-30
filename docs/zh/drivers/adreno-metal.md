@@ -153,3 +153,6 @@ Genshin兼容修复包含未提交FIFO预留清理、压缩采样资产用途及
 共用D32S8存储在上游草稿中默认关闭，通过m2v-ds-shared=1或值型标记显式启用。首次配对、公开视图、跨提交、换搭档回退与普通组合附件的逐像素对照保留。
 
 原生分离DS私有接口保持opt-in；草稿包含Turnip原型补丁和入口契约测试。该补丁尚需在上游Mesa补丁基线上重放并重新资格，故未加入默认compiler patch列表。无私有接口时运行时保留兼容回退。普通设备创建不自动运行GPU自检。
+## 合成工作线程调度
+
+渲染服务在四个runtime工作者就绪前设置user-interactive QoS。编码线程取得CoreAnimation的Mach调度策略后，将该策略传给runtime工作者；线程权利数量有界，设置失败会重试。Darwin围栏watcher继承请求线程的QoS和相对优先级。普通客户端、编译及缓存辅助线程保持原调度行为。新增 `nmb_device_open_with_worker_start` 接收进程生命周期内有效的线程安全回调，原入口继续保留。
