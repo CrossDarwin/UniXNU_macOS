@@ -57,6 +57,7 @@ PATCHES = [ROOT / 'drivers/AdrenoMetal/bridge/patches' / name for name in [
     '0098-runtime-n3-block-reuse.patch',
     '0099-runtime-n3-upload-ring.patch',
     '0100-runtime-n2-pass-fusion-and-desc.patch',
+    '0101-air-prune-zero-mask-guards.patch',
 ]]
 
 
