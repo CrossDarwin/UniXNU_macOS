@@ -394,7 +394,7 @@ diff --color -ruN a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
 +		reserved_size = 0;
 +	}
 +	for (unsigned int i = 0; arm_vm_outside_pair(pairs, pairs_size, i, &base, &end); i++) {
-+		if (end <= base || base < gDramBase || end > gPhysBase) {
++		if (end <= base || base < gDramBase || end > gPhysBase || end - gDramBase > gDramSize) {
 +			continue;
 +		}
 +		arm_vm_outside_add(base, end, reserved, reserved_size, 0);
