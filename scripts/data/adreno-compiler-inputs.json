@@ -85,7 +85,8 @@
     "patches/mesa/turnip-n3-import-reuse-and-cache-caps.patch",
     "patches/mesa/turnip-darwin-metal-native-2d.patch",
     "patches/mesa/turnip-darwin-arbiter-kmd-hook.patch",
-    "patches/mesa/turnip-darwin-defer-cached-shader-upload.patch"
+    "patches/mesa/turnip-darwin-defer-cached-shader-upload.patch",
+    "patches/mesa/turnip-darwin-archive-primer-shaders.patch"
   ],
   "integer_fma_reference": {
     "repository": "https://github.com/ucb-bar/berkeley-softfloat-3",

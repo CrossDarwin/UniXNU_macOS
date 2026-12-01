@@ -1,0 +1,165 @@
+diff --git a/src/vulkan/runtime/vk_pipeline_cache.c b/src/vulkan/runtime/vk_pipeline_cache.c
+--- a/src/vulkan/runtime/vk_pipeline_cache.c
++++ b/src/vulkan/runtime/vk_pipeline_cache.c
+@@ -556,6 +556,41 @@
+    return -1;
+ }
+ 
++/* The caller retains a reference. Replace only the cache's own reference, and
++ * only while it still points at the object we serialized. */
++bool
++vk_pipeline_cache_archive_object(struct vk_pipeline_cache *cache,
++                   struct vk_pipeline_cache_object *object)
++{
++   if (!cache->object_cache || cache->weak_ref ||
++       object->ops == &vk_raw_data_cache_object_ops)
++      return false;
++   int32_t type = find_type_for_ops(cache->base.device->physical, object->ops);
++   if (type < 0)
++      return false;
++   struct blob bytes;
++   blob_init(&bytes);
++   uint32_t size;
++   struct vk_raw_data_cache_object *raw = NULL;
++   if (vk_pipeline_cache_object_serialize(cache, object, &bytes, &size))
++      raw = vk_raw_data_cache_object_create(cache->base.device, object->key_data,
++                                            object->key_size, bytes.data, size);
++   blob_finish(&bytes);
++   if (!raw)
++      return false;
++   raw->import_type = type;
++   uint32_t hash = object_key_hash(object);
++   vk_pipeline_cache_lock(cache);
++   struct set_entry *entry =
++      _mesa_set_search_pre_hashed(cache->object_cache, hash, object);
++   bool replaced = entry && entry->key == (const void *)object;
++   if (replaced)
++      entry->key = &raw->base;
++   vk_pipeline_cache_unlock(cache);
++   vk_pipeline_cache_object_unref(cache->base.device, replaced ? object : &raw->base);
++   return replaced;
++}
++
+ static const struct vk_pipeline_cache_object_ops *
+ find_ops_for_type(const struct vk_physical_device *pdevice,
+                   int32_t type)
+diff --git a/src/vulkan/runtime/vk_pipeline_cache.h b/src/vulkan/runtime/vk_pipeline_cache.h
+--- a/src/vulkan/runtime/vk_pipeline_cache.h
++++ b/src/vulkan/runtime/vk_pipeline_cache.h
+@@ -238,6 +238,13 @@
+                                 const struct vk_pipeline_cache_object_ops *ops,
+                                 bool *cache_hit);
+ 
++/* Replace only the strong cache reference with its driver-serialized form.
++ * The caller must hold the live object throughout the call.
++ */
++bool
++vk_pipeline_cache_archive_object(struct vk_pipeline_cache *cache,
++                                 struct vk_pipeline_cache_object *object);
++
+ /** Adds an object to the pipeline cache
+  *
+  * This function adds the given object to the pipeline cache.  We do not
+diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
+--- a/src/freedreno/vulkan/tu_device.h
++++ b/src/freedreno/vulkan/tu_device.h
+@@ -152,6 +152,7 @@
+    bool expose_double_threadsize;
+ 
+    /* Whether performance counter selector registers can be written by userspace CSes. */
++   bool archive_compiler_shaders;
+    bool is_perf_cntr_selectable;
+ 
+    bool enable_texel_buffer_emulation;
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -1880,6 +1880,11 @@
+    if (const char *lazy_shaders = getenv("TU_DARWIN_LAZY_CACHE");
+        lazy_shaders && !strcmp(lazy_shaders, "1"))
+       device->vk.deferred_pipeline_cache_ops = &tu_shader_ops;
++   if (const char *archive = getenv("TU_DARWIN_PRIME_ARCHIVE");
++       archive && !strcmp(archive, "1") && !strcmp(getprogname(), "ShaderCacheWorker")) {
++      device->archive_compiler_shaders = true;
++      device->vk.deferred_pipeline_cache_ops = &tu_shader_ops;
++   }
+ #endif
+ 
+    /* gen8 and onwards must use kernel UAPI for perfcntr management */
+diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -25,6 +25,9 @@
+ #include "ir3/ir3_nir.h"
+ #include "tu_cmd_buffer.h"
+ #include "tu_cs.h"
++#ifdef TU_HAS_DARWIN
++#include <sys/sysctl.h>
++#endif
+ #include "tu_device.h"
+ #include "tu_formats.h"
+ #include "tu_knl.h"
+@@ -1605,6 +1608,27 @@
+    _mesa_blake3_final(&ctx, hash);
+ }
+ 
++static void
++tu_archive_compiler_shader(struct vk_pipeline_cache *cache,
++                           struct vk_pipeline_cache_object *object)
++{
++   if (vk_pipeline_cache_archive_object(cache, object)) {
++#ifdef TU_HAS_DARWIN
++      static uint64_t archive_count;
++      uint64_t n = __atomic_add_fetch(&archive_count, 1, __ATOMIC_RELAXED);
++      if ((n & (n - 1)) == 0) {
++         char session[64] = {};
++         size_t size = sizeof(session);
++         if (sysctlbyname("kern.bootsessionuuid", session, &size, NULL, 0) != 0)
++            session[0] = 0;
++         session[sizeof(session) - 1] = 0;
++         fprintf(stderr, "prime-cache-archive pid=%d boot=%s count=%llu\n",
++                 (int)getpid(), session, (unsigned long long)n);
++      }
++#endif
++   }
++}
++
+ static struct tu_shader *
+ tu_pipeline_cache_lookup(struct vk_pipeline_cache *cache,
+                          const void *key_data, size_t key_size,
+@@ -1613,6 +1637,13 @@
+    struct vk_pipeline_cache_object *object =
+       vk_pipeline_cache_lookup_object(cache, key_data, key_size,
+                                       &tu_shader_ops, application_cache_hit);
++   struct tu_device *dev = container_of(cache->base.device, struct tu_device, vk);
++   if (dev->physical_device->archive_compiler_shaders) {
++      if (!object)
++         return NULL;
++      tu_archive_compiler_shader(cache, object);
++      return container_of(object, struct tu_shader, base);
++   }
+    if (object)
+       return container_of(object, struct tu_shader, base);
+ 
+@@ -1622,7 +1653,6 @@
+     * under several pipeline caches compiles them once. It was not found in
+     * the application's cache, which now takes it.
+     */
+-   struct tu_device *dev = container_of(cache->base.device, struct tu_device, vk);
+    if (cache != dev->mem_cache) {
+       bool unused;
+       object = vk_pipeline_cache_lookup_object(dev->mem_cache, key_data, key_size,
+@@ -1643,7 +1673,13 @@
+ {
+    struct vk_pipeline_cache_object *object =
+       vk_pipeline_cache_add_object(cache, &shader->base);
++   /* The standalone compiler publishes its application cache. A second strong
++    * reference in mem_cache would keep every executable resident until exit. */
+    struct tu_device *dev = container_of(cache->base.device, struct tu_device, vk);
++   if (dev->physical_device->archive_compiler_shaders) {
++      tu_archive_compiler_shader(cache, object);
++      return container_of(object, struct tu_shader, base);
++   }
+    if (cache != dev->mem_cache) {
+       /* Kept in the device's cache as well, for the other pipeline caches
+        * (tu_pipeline_cache_lookup).
