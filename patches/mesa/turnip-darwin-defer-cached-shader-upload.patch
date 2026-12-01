@@ -1,0 +1,85 @@
+diff --git a/src/vulkan/runtime/vk_physical_device.h b/src/vulkan/runtime/vk_physical_device.h
+--- a/src/vulkan/runtime/vk_physical_device.h
++++ b/src/vulkan/runtime/vk_physical_device.h
+@@ -116,6 +116,9 @@
+     * expensive for objects that aren't hit.
+     */
+    const struct vk_pipeline_cache_object_ops *const *pipeline_cache_import_ops;
++
++   /* Import this type as bytes until its first typed lookup. */
++   const struct vk_pipeline_cache_object_ops *deferred_pipeline_cache_ops;
+ };
+ 
+ VK_DEFINE_HANDLE_CASTS(vk_physical_device, base, VkPhysicalDevice,
+diff --git a/src/vulkan/runtime/vk_pipeline_cache.h b/src/vulkan/runtime/vk_pipeline_cache.h
+--- a/src/vulkan/runtime/vk_pipeline_cache.h
++++ b/src/vulkan/runtime/vk_pipeline_cache.h
+@@ -299,6 +299,7 @@
+  */
+ struct vk_raw_data_cache_object {
+    struct vk_pipeline_cache_object base;
++   int32_t import_type; /* Preserve the wire type across an untouched cache export. */
+ 
+    const void *data;
+    size_t data_size;
+diff --git a/src/vulkan/runtime/vk_pipeline_cache.c b/src/vulkan/runtime/vk_pipeline_cache.c
+--- a/src/vulkan/runtime/vk_pipeline_cache.c
++++ b/src/vulkan/runtime/vk_pipeline_cache.c
+@@ -117,6 +117,7 @@
+    vk_pipeline_cache_object_init(device, &data_obj->base,
+                                  &vk_raw_data_cache_object_ops,
+                                  obj_key_data, key_size);
++   data_obj->import_type = -1;
+    data_obj->data = obj_data;
+    data_obj->data_size = data_size;
+ 
+@@ -597,9 +598,20 @@
+       const struct vk_pipeline_cache_object_ops *ops =
+          find_ops_for_type(cache->base.device->physical, type);
+ 
+-      struct vk_pipeline_cache_object *object =
+-         vk_pipeline_cache_create_and_insert_object(cache, key_data, key_size,
+-                                                    data, data_size, ops);
++      struct vk_pipeline_cache_object *object = NULL;
++      if (ops && ops == cache->base.device->physical->deferred_pipeline_cache_ops &&
++          !cache->weak_ref) {
++         struct vk_raw_data_cache_object *raw =
++            vk_raw_data_cache_object_create(cache->base.device, key_data, key_size,
++                                            data, data_size);
++         if (raw) {
++            raw->import_type = type;
++            object = vk_pipeline_cache_add_object(cache, &raw->base);
++         }
++      } else {
++         object = vk_pipeline_cache_create_and_insert_object(cache, key_data, key_size,
++                                                              data, data_size, ops);
++      }
+ 
+       if (object == NULL) {
+          vk_pipeline_cache_log(cache, "Failed to load pipeline cache object");
+@@ -759,7 +771,9 @@
+ 
+          size_t blob_size_save = blob.size;
+ 
+-         int32_t type = find_type_for_ops(device->physical, object->ops);
++         int32_t type = object->ops == &vk_raw_data_cache_object_ops
++            ? container_of(object, struct vk_raw_data_cache_object, base)->import_type
++            : find_type_for_ops(device->physical, object->ops);
+          blob_write_uint32(&blob, type);
+          blob_write_uint32(&blob, object->key_size);
+          intptr_t data_size_resv = blob_reserve_uint32(&blob);
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -1876,6 +1876,11 @@
+    device->vk.disk_cache = disk_cache_create(device->name, buf, 0);
+ 
+    device->vk.pipeline_cache_import_ops = cache_import_ops;
++#ifdef TU_HAS_DARWIN
++   if (const char *lazy_shaders = getenv("TU_DARWIN_LAZY_CACHE");
++       lazy_shaders && !strcmp(lazy_shaders, "1"))
++      device->vk.deferred_pipeline_cache_ops = &tu_shader_ops;
++#endif
+ 
+    /* gen8 and onwards must use kernel UAPI for perfcntr management */
+    device->is_perf_cntr_selectable &= (device->info->chip <= 7);
